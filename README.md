@@ -143,7 +143,9 @@ it was, so flipping away and back picks the show up where it left off.
 - Stateful channels: per-channel file and position saved atomically, resumed on return
 - Files play in natural order and loop; deleted files are skipped gracefully
 - Old-TV style green channel number overlay; settles rapid button presses into one switch
-- Volume limits, any-button wake from "off", HDMI-CEC power hooks for the TV
+- GPIO IR receiver read directly: channel up/down on the Pi, while the TV keeps its own power and volume buttons
+- Follows the TV's power over HDMI-CEC, pausing while it's off so channels don't move on overnight
+- Every programme normalised to the same loudness (EBU R128 `loudnorm`)
 - Calm "Please stand by" screen for empty channels, recovers on its own when files appear
 - Drives mpv over its JSON IPC socket; Python standard library only
 - `setup-pi.sh` turns a fresh Raspberry Pi OS Lite install into the finished box;

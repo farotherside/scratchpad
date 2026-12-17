@@ -13,6 +13,8 @@ from .channels import ChannelSet
 from .config import load_config
 from .mpv import Mpv, MpvError
 from .player import KEY_MESSAGE, Player, build_input_conf, build_mpv_args
+from .remote import IrRemote
+from .tv import TvMonitor
 
 
 def main(argv=None) -> int:
@@ -51,7 +53,23 @@ def main(argv=None) -> int:
     events: Queue = Queue()
     mpv = Mpv(cfg.mpv_path, [], os.path.join(workdir, "mpv.sock"), events,
               terminal_input=cfg.terminal_input)
-    player = Player(cfg, channels, mpv, events)
+
+    tv = None
+    if cfg.tv_power in ("auto", "cec"):
+        if shutil.which("cec-ctl"):
+            tv = TvMonitor(cfg.cec_device, events, cfg.cec_poll_seconds)
+        else:
+            log.warning("cec-ctl not found: can't ask the TV whether it's on")
+
+    remote = None
+    if cfg.ir_codes:
+        if sys.platform.startswith("linux"):
+            remote = IrRemote(cfg.ir_device_name, cfg.ir_code_map(), events,
+                              cfg.ir_repeat_gap_seconds, KEY_MESSAGE)
+        else:
+            log.warning("ir_codes are set, but IR receivers are only read on Linux")
+
+    player = Player(cfg, channels, mpv, events, tv=tv)
     mpv.args = build_mpv_args(cfg, input_conf, player.volume)
 
     def request_quit(*_):
@@ -61,11 +79,18 @@ def main(argv=None) -> int:
 
     try:
         mpv.start()
+        if remote is not None:
+            remote.start()
+        if tv is not None:
+            tv.start()
         player.run()
     except MpvError as e:
         log.error("%s", e)
         return 1
     finally:
+        for helper in (remote, tv):
+            if helper is not None:
+                helper.stop()
         mpv.stop()
         shutil.rmtree(workdir, ignore_errors=True)
     # A non-zero exit when mpv died on its own lets systemd restart us.
