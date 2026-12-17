@@ -1,0 +1,15 @@
+{
+  "channels_dir": "/srv/clicker/channels",
+  "volume_default": 60,
+  "volume_max": 85,
+  "keys": {
+    "channel_up": ["UP", "PGUP"],
+    "channel_down": ["DOWN", "PGDWN"],
+    "volume_up": ["RIGHT"],
+    "volume_down": ["LEFT"],
+    "power": ["p"],
+    "quit": []
+  },
+  "on_power_off": ["cec-ctl", "-d", "/dev/cec0", "--to", "0", "--standby"],
+  "on_power_on": ["cec-ctl", "-d", "/dev/cec0", "--to", "0", "--image-view-on"]
+}

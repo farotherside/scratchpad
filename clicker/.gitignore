@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+
+# Local test media and player state
+channels/
+.state.json
+.state.json.tmp
