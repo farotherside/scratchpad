@@ -2,7 +2,8 @@
 # Turn a fresh Raspberry Pi OS Lite (64-bit) install into a clicker TV box.
 #
 # Run on the Pi, as root, from a copy of this repository:
-#   sudo tools/setup-pi.sh [--resolution 1920x1080@60] [--hdmi HDMI-A-1] [--overlay] [--reboot]
+#   sudo tools/setup-pi.sh [--resolution 1920x1080@60] [--hdmi HDMI-A-1]
+#                          [--ir-gpio 17 | --no-ir] [--overlay] [--reboot]
 #
 # Safe to run again: every step checks before changing anything, and a re-run
 # is how updated code gets installed (tools/deploy.sh does exactly that).
@@ -10,6 +11,9 @@
 #   --resolution  Mode forced on the HDMI port, so the box still has a screen
 #                 to draw on if the TV was off when it booted. Default 1920x1080@60.
 #   --hdmi        Port to force. HDMI-A-1 is the port next to the power socket.
+#   --ir-gpio     GPIO (BCM number) the IR receiver's signal pin is wired to.
+#                 Default 17, which is physical pin 11.
+#   --no-ir       No GPIO IR receiver (e.g. using a USB one instead).
 #   --overlay     Make the system files read-only (changes are kept in RAM and
 #                 lost on reboot). Requires /srv/clicker to be its own drive or
 #                 partition, so channels and state still get saved.
@@ -18,15 +22,18 @@ set -euo pipefail
 
 RESOLUTION="1920x1080@60"
 HDMI_PORT="HDMI-A-1"
+IR_GPIO=17
 OVERLAY=0
 REBOOT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --resolution) RESOLUTION="$2"; shift 2 ;;
     --hdmi) HDMI_PORT="$2"; shift 2 ;;
+    --ir-gpio) IR_GPIO="$2"; shift 2 ;;
+    --no-ir) IR_GPIO=""; shift ;;
     --overlay) OVERLAY=1; shift ;;
     --reboot) REBOOT=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -97,8 +104,15 @@ if [ ! -f "$CONF_DIR/config.json" ]; then
   "terminal_input": true,
   "mpv_args": ["--vo=gpu", "--gpu-context=drm"],
   "keys": {"quit": []},
-  "on_power_off": ["cec-ctl", "-d", "/dev/cec0", "--to", "0", "--standby"],
-  "on_power_on": ["cec-ctl", "-d", "/dev/cec0", "--to", "0", "--image-view-on"]
+  "volume_default": 100,
+  "volume_min": 100,
+  "volume_max": 100,
+  "tv_power": "auto",
+  "ir_codes": {
+    "channel_up": [],
+    "channel_down": [],
+    "tv_power": []
+  }
 }
 EOF
 else
@@ -122,6 +136,9 @@ WorkingDirectory=$APP_DIR
 Environment=PYTHONPATH=$APP_DIR PYTHONUNBUFFERED=1
 # Announce the box to the TV over HDMI-CEC; harmless if CEC isn't available.
 ExecStartPre=-/usr/bin/cec-ctl -d /dev/cec0 --playback --osd-name clicker
+# Decode every IR remote protocol, with no keymap: the player maps raw codes
+# itself. Runs as root (+), and is harmless without a receiver (-).
+ExecStartPre=-+/usr/bin/ir-keytable -c -p all
 ExecStart=/usr/bin/python3 -m clicker --config $CONF_DIR/config.json
 # mpv draws on the console and reads the remote's key presses from it.
 StandardInput=tty-force
@@ -163,8 +180,23 @@ printf '%s\n' "$line" > "$CMDLINE"
 [ "$before" = "$(cat "$CMDLINE")" ] || REBOOT_NEEDED=1
 
 CONFIG_TXT="$BOOT/config.txt"
-if ! grep -q '^disable_splash=1' "$CONFIG_TXT"; then
-  printf '\n# clicker: no rainbow splash at boot\ndisable_splash=1\n' >> "$CONFIG_TXT"
+[ -f "$CONFIG_TXT.clicker-orig" ] || cp "$CONFIG_TXT" "$CONFIG_TXT.clicker-orig"
+# Make LINE the only line in config.txt matching PATTERN. [all] ends any
+# model-specific section, so the line applies whatever the Pi.
+set_config_line() {
+  local pattern="$1" wanted="$2"
+  if grep -qxF "$wanted" "$CONFIG_TXT"; then return; fi
+  sed -i "/$pattern/d" "$CONFIG_TXT"
+  printf '\n[all]\n%s\n' "$wanted" >> "$CONFIG_TXT"
+  REBOOT_NEEDED=1
+}
+set_config_line '^disable_splash=' 'disable_splash=1'
+if [ -n "$IR_GPIO" ]; then
+  # IR receiver on GPIO. rc-empty: no keymap, so the TV remote's buttons can't
+  # turn into stray key presses; the player reads raw codes instead.
+  set_config_line '^dtoverlay=gpio-ir' "dtoverlay=gpio-ir,gpio_pin=${IR_GPIO},rc-map-name=rc-empty"
+elif grep -q '^dtoverlay=gpio-ir' "$CONFIG_TXT"; then
+  sed -i '/^dtoverlay=gpio-ir/d' "$CONFIG_TXT"
   REBOOT_NEEDED=1
 fi
 
@@ -206,4 +238,7 @@ cat <<EOF
 Channels go in $DATA_DIR/channels/1, 2, 3 ... (state is kept in $DATA_DIR/state).
 Logs:    journalctl -u clicker -f
 Config:  $CONF_DIR/config.json  (then: sudo systemctl restart clicker)
+Remote:  find button codes with
+         cd $APP_DIR && sudo python3 -m clicker.learn
+         and put them under "ir_codes" in the config.
 EOF

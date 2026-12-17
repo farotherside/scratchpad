@@ -5,7 +5,8 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Dict, List, Optional
 
-# mpv key names -> actions. A FLIRC receiver is programmed to send these keys.
+# mpv key names -> actions, for a keyboard (testing) or a USB IR receiver
+# that pretends to be one.
 DEFAULT_KEYS: Dict[str, List[str]] = {
     "channel_up": ["UP", "PGUP"],
     "channel_down": ["DOWN", "PGDWN"],
@@ -16,6 +17,16 @@ DEFAULT_KEYS: Dict[str, List[str]] = {
 }
 
 ACTIONS = set(DEFAULT_KEYS)
+# Actions a remote's IR codes can trigger. "tv_power" is the TV's own power
+# button, seen by our receiver too: it tells the player the TV may have
+# switched on or off.
+IR_ACTIONS = (ACTIONS - {"quit"}) | {"tv_power"}
+TV_POWER_MODES = ("off", "auto", "cec", "ir")
+
+# EBU R128 loudness normalisation: every programme comes out at about the same
+# loudness, with peaks held below clipping. It looks ahead a few seconds, so
+# even the first moment after a channel change is at the right level.
+DEFAULT_AUDIO_FILTER = "loudnorm=I=-20:TP=-2:LRA=7,aresample=48000"
 
 
 @dataclass
@@ -29,6 +40,7 @@ class Config:
     mpv_args: List[str] = field(default_factory=list)
     fullscreen: bool = True
     normalize_audio: bool = True
+    audio_filter: str = DEFAULT_AUDIO_FILTER
     # Let mpv read keys from the console it was started on. Needed on the Pi,
     # where there's no window to take keyboard focus.
     terminal_input: bool = False
@@ -52,6 +64,27 @@ class Config:
 
     keys: Dict[str, List[str]] = field(default_factory=lambda: dict(DEFAULT_KEYS))
 
+    # IR receiver on GPIO (Linux only). The kernel decodes the remote and
+    # reports a scancode per button; map scancodes to actions here. Codes not
+    # listed are ignored, so the TV's own volume and mute buttons do nothing.
+    # Find codes with: python3 -m clicker.learn
+    ir_device_name: str = "gpio_ir_recv"
+    ir_codes: Dict[str, List[str]] = field(default_factory=dict)
+    # A held button repeats its code; repeats closer together than this count
+    # as one press.
+    ir_repeat_gap_seconds: float = 0.35
+
+    # Follow the TV's own power state, pausing while it's off:
+    #   off  - don't (Mac testing, or no way to tell)
+    #   cec  - ask the TV over HDMI-CEC
+    #   ir   - toggle on the TV's power code (see ir_codes "tv_power")
+    #   auto - CEC once the TV has answered, the IR toggle until then
+    tv_power: str = "off"
+    cec_device: str = "/dev/cec0"
+    cec_poll_seconds: float = 20.0
+    # When the TV comes on, ask it to switch to our HDMI input.
+    cec_switch_input: bool = True
+
     # Commands run on power off / on, e.g. to put the TV to sleep over HDMI-CEC.
     on_power_off: List[str] = field(default_factory=list)
     on_power_on: List[str] = field(default_factory=list)
@@ -63,6 +96,23 @@ class Config:
     @property
     def state_path(self) -> Optional[Path]:
         return Path(self.state_dir).expanduser() if self.state_dir else None
+
+    def ir_code_map(self) -> Dict[int, str]:
+        """Scancode -> action."""
+        out = {}
+        for action, codes in self.ir_codes.items():
+            for code in codes:
+                out[parse_code(code)] = action
+        return out
+
+
+def parse_code(code) -> int:
+    """Accept 0x1a2b, "0x1a2b" or "6699"."""
+    if isinstance(code, bool):
+        raise ValueError("bad IR code %r" % (code,))
+    if isinstance(code, int):
+        return code
+    return int(str(code).strip(), 0)
 
 
 def load_config(path: Optional[str]) -> Config:
@@ -88,4 +138,20 @@ def load_config(path: Optional[str]) -> Config:
         setattr(cfg, key, value)
     if not (0 <= cfg.volume_min <= cfg.volume_default <= cfg.volume_max <= 100):
         raise ValueError("%s: need 0 <= volume_min <= volume_default <= volume_max <= 100" % path)
+    bad = set(cfg.ir_codes) - IR_ACTIONS
+    if bad:
+        raise ValueError("%s: unknown ir_codes actions: %s" % (path, ", ".join(sorted(bad))))
+    seen: Dict[int, str] = {}
+    for action, codes in cfg.ir_codes.items():
+        for code in codes:
+            try:
+                n = parse_code(code)
+            except ValueError:
+                raise ValueError("%s: bad IR code %r for %s" % (path, code, action))
+            if n in seen and seen[n] != action:
+                raise ValueError("%s: IR code %r is used for both %s and %s"
+                                 % (path, code, seen[n], action))
+            seen[n] = action
+    if cfg.tv_power not in TV_POWER_MODES:
+        raise ValueError("%s: tv_power must be one of %s" % (path, ", ".join(TV_POWER_MODES)))
     return cfg

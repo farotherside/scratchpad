@@ -222,5 +222,79 @@ class PlayerTests(unittest.TestCase):
         self.assertEqual(self.mpv.loads()[-1], ("1/a1.mp4", 57.0))
 
 
+class FakeTv:
+    def __init__(self, cec_works):
+        self.cec_works = cec_works
+        self.pokes = 0
+        self.switches = 0
+
+    def poke(self):
+        self.pokes += 1
+
+    def switch_input(self):
+        self.switches += 1
+
+
+class TvPowerTests(PlayerTests):
+    """The TV is switched on and off with its own remote; the player follows.
+    Inherits every PlayerTests case, so they also run with TV tracking on."""
+
+    def make_player(self):
+        self.tv = FakeTv(cec_works=True)
+        self.cfg.tv_power = "auto"
+        return Player(self.cfg, ChannelSet(self.root), self.mpv, Queue(),
+                      clock=self.clock, tv=self.tv)
+
+    def tv_state(self, state):
+        self.p.handle_event({"event": "clicker-tv", "state": state})
+
+    def pauses(self):
+        return [c[2] for c in self.mpv.commands if c[:2] == ("set_property", "pause")]
+
+    def test_tv_off_pauses_and_saves_then_on_resumes(self):
+        self.p.start()
+        self.play_started(95.0)
+        self.tv_state("on")              # routine report: nothing to do
+        self.assertEqual(self.pauses(), [])
+        self.tv_state("standby")
+        self.assertEqual(self.pauses(), [True])
+        self.assertEqual(self.saved(1), Position("a1.mp4", 95.0))
+        self.tv_state("standby")         # still off: no repeat
+        self.tv_state("on")
+        self.assertEqual(self.pauses(), [True, False])
+        self.assertEqual(self.tv.switches, 1)
+
+    def test_tv_power_button_asks_the_tv_when_cec_works(self):
+        self.p.start()
+        self.press("tv_power")
+        self.assertEqual(self.tv.pokes, 1)
+        self.assertEqual(self.pauses(), [])
+
+    def test_without_cec_the_power_button_toggles(self):
+        self.tv.cec_works = False
+        self.p.start()
+        self.play_started(10.0)
+        self.press("tv_power")
+        self.press("tv_power")
+        self.assertEqual(self.pauses(), [True, False])
+        self.assertEqual(self.tv.switches, 0)
+
+    def test_channel_press_while_paused_resumes_and_switches(self):
+        self.p.start()
+        self.play_started(10.0)
+        self.tv_state("standby")
+        self.press("channel_up")
+        self.settle()
+        self.assertEqual(self.pauses(), [True, False])
+        self.assertEqual(self.mpv.loads()[-1][0], "2/b1.mp4")
+
+    def test_mode_off_ignores_the_tv(self):
+        self.cfg.tv_power = "off"
+        self.tv.cec_works = False
+        self.p.start()
+        self.press("tv_power")
+        self.assertEqual((self.pauses(), self.tv.pokes), ([], 0))
+
+
 if __name__ == "__main__":
     unittest.main()

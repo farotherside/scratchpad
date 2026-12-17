@@ -13,6 +13,7 @@ from typing import Callable, List, Optional
 
 from .channels import Channel, ChannelSet, Position, read_json, write_json_atomic
 from .config import Config
+from .tv import TV_EVENT
 
 log = logging.getLogger(__name__)
 
@@ -62,19 +63,21 @@ def build_mpv_args(cfg: Config, input_conf_path: str, volume: int) -> List[str]:
     ]
     if cfg.fullscreen:
         args.append("--fullscreen")
-    if cfg.normalize_audio:
-        args.append("--af=dynaudnorm")
+    if cfg.normalize_audio and cfg.audio_filter:
+        args.append("--af=" + cfg.audio_filter)
     return args + list(cfg.mpv_args)
 
 
 class Player:
     def __init__(self, cfg: Config, channels: ChannelSet, mpv, events: Queue,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, tv=None):
         self.cfg = cfg
         self.channels = channels
         self.mpv = mpv
         self.events = events
         self.clock = clock
+        self.tv = tv                     # TvMonitor, when following the TV's power
+        self.tv_paused = False           # paused because the TV is (believed) off
 
         self.current: Optional[Channel] = None
         self.position = Position(None)   # where the current channel is
@@ -155,6 +158,8 @@ class Player:
                 self.errors_in_a_row = 0
         elif name == "end-file":
             self._on_end_file(ev)
+        elif name == TV_EVENT:
+            self.on_tv_state(ev.get("state"))
         elif name in ("shutdown", "clicker-disconnected"):
             log.info("mpv went away; exiting")
             self.running = False
@@ -183,10 +188,18 @@ class Player:
             self.quit_requested = True
             self.running = False
             return
+        if action == "tv_power":
+            self.on_tv_power_button()
+            return
         if not self.power:
             # Any button wakes it up: there is no wrong button to press.
             self.power_on()
             return
+        if self.tv_paused:
+            # Pressing a button means someone is watching, whatever we
+            # thought about the TV. If it really is off, the next CEC check
+            # will pause again.
+            self._tv_resume(switch_input=False)
         if action == "power":
             self.power_off()
         elif action in ("channel_up", "channel_down"):
@@ -230,12 +243,58 @@ class Player:
     def _clamp_volume(self, value: int) -> int:
         return max(self.cfg.volume_min, min(self.cfg.volume_max, int(value)))
 
+    # ----- the TV's own power -------------------------------------------------------
+
+    def on_tv_state(self, state: Optional[str]) -> None:
+        """A power-status report from the TV over CEC."""
+        if not self.power:
+            return
+        if state == "standby" and not self.tv_paused:
+            self._tv_pause()
+        elif state == "on" and self.tv_paused:
+            self._tv_resume(switch_input=True)
+
+    def on_tv_power_button(self) -> None:
+        """Our receiver saw the TV remote's power button."""
+        mode = self.cfg.tv_power
+        if mode == "off" or not self.power:
+            return
+        if self.tv is not None and (self.tv.cec_works or mode == "cec"):
+            self.tv.poke()               # let the TV itself tell us
+        elif mode in ("auto", "ir"):
+            # No CEC answer: assume each press flips the TV on or off.
+            if self.tv_paused:
+                self._tv_resume(switch_input=False)
+            else:
+                self._tv_pause()
+
+    def _tv_pause(self) -> None:
+        log.info("TV is off: pausing")
+        self.pending_channel = None
+        self._save_position(force=True)
+        self._cmd("set_property", "pause", True)
+        self.tv_paused = True
+
+    def _tv_resume(self, switch_input: bool) -> None:
+        log.info("TV is on: resuming")
+        self.tv_paused = False
+        self._cmd("set_property", "pause", False)
+        if switch_input and self.tv is not None and self.cfg.cec_switch_input:
+            self.tv.switch_input()
+        if self.standby:
+            self._show_standby()
+        elif self.current is not None:
+            self._show(self.current.label)
+
     # ----- power -----------------------------------------------------------------
 
     def power_off(self) -> None:
         self._save_position(force=True)
         self.pending_channel = None
         self.power = False
+        if self.tv_paused:
+            self.tv_paused = False
+            self._cmd("set_property", "pause", False)
         self.entry_id = None
         self.loaded = False
         self._blank()
