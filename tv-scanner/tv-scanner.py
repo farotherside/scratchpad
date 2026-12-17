@@ -144,6 +144,9 @@ class LocalEpisode:
     episode: int
     path: Path
     title: str = ""        # episode title parsed from the filename, if any
+    part: str = ""         # segment letter: "a" for S01E01a
+    special: bool = False  # special / extra (S00, E00, "Specials" folder …)
+    resolved: bool = False # a special whose title matched a regular episode
 
 
 @dataclass
@@ -152,6 +155,10 @@ class RemoteEpisode:
     episode: int
     name: str
     airdate: str           # may be empty string
+    assume_aired: bool = False   # no air date, but the show has ended
+
+    def is_aired(self, today: str) -> bool:
+        return self.assume_aired or bool(self.airdate and self.airdate <= today)
 
 
 @dataclass
@@ -173,10 +180,17 @@ class ShowReport:
     match_note: str = ""                       # human-readable evidence for the match
     match_flag: str = ""                       # "", "low" or "ambiguous"
     alternatives: list = field(default_factory=list)   # other candidates considered
+    # File → episode resolution (see resolve_episodes)
+    partial: list = field(default_factory=list)        # [(RemoteEpisode, [missing segment names])]
+    unidentified: list = field(default_factory=list)   # LocalEpisodes tied to no remote episode
+    renumbered: list = field(default_factory=list)     # [(LocalEpisode, RemoteEpisode)] matched by title
+    covered: set = field(default_factory=set)          # remote (season, episode) slots found on disk
+    by_title: int = 0                                  # files matched by episode title
+    numbering_differs: bool = False                    # file numbering ≠ the source's numbering
 
     @property
     def ok(self) -> bool:
-        return not self.missing and not self.lookup_error
+        return not self.missing and not self.partial and not self.lookup_error
 
 
 # ---------------------------------------------------------------------------
@@ -293,32 +307,63 @@ _MULTI_EP_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Single-episode patterns tried in order
+# SxxEyy with an optional segment letter: S01E01a, S01E01b
+_SXXEYY_RE = re.compile(r"[Ss](\d+)[Ee](\d+)(?:([a-eA-E])(?![A-Za-z]))?")
+
+# Extras numbered apart from episodes: "S01X01 - …", "Ex01 …"
+_EXTRA_RE = re.compile(r"(?:^|[\s._-])(?:[Ss](\d+)[Xx]|[Ee][Xx])(\d+)(?!\d)")
+
+# Other single-episode patterns, tried in order
 _EP_PATTERNS = [
-    re.compile(r"[Ss](\d+)[Ee](\d+)", re.IGNORECASE),
-    re.compile(r"(\d+)[xX](\d+)"),
+    re.compile(r"(?<![A-Za-z0-9])(\d+)[xX](\d+)"),
     re.compile(r"(?<!\d)(\d)(\d{2})(?!\d)"),
 ]
 
 
-def _parse_episode_token(stem: str) -> Tuple[List[Tuple[int, int]], int]:
-    """Return ([(season, episode), …], index just past the episode token)."""
-    # Try multi-episode first: S01E01-E03 or S01E01E02
+@dataclass
+class ParsedName:
+    episodes: List[Tuple[int, int]]   # [(season, episode), …]; may hold zeros for specials
+    end: int = 0                      # index just past the episode token
+    part: str = ""                    # segment letter, lower-case
+    special: bool = False             # S00 / E00 / extras numbering
+
+
+def _parse_name(stem: str) -> ParsedName:
+    # Multi-episode first: S01E01-E03 or S01E01E02
     m = _MULTI_EP_RE.search(stem)
     if m:
         s, e_start, e_end = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 0 < s < 100 and 0 < e_start < 300 and 0 < e_end < 300 and e_end >= e_start:
-            return [(s, e) for e in range(e_start, e_end + 1)], m.end()
+        if s < 100 and e_start < 300 and 0 < e_end < 300 and e_end >= e_start:
+            return ParsedName([(s, e) for e in range(e_start, e_end + 1)], m.end(),
+                              special=(s == 0 or e_start == 0))
 
-    # Single-episode patterns
+    m = _SXXEYY_RE.search(stem)
+    if m:
+        s, e = int(m.group(1)), int(m.group(2))
+        if s < 100 and e < 300:
+            return ParsedName([(s, e)], m.end(), part=(m.group(3) or "").lower(),
+                              special=(s == 0 or e == 0))
+
+    m = _EXTRA_RE.search(stem)
+    if m:
+        return ParsedName([(int(m.group(1) or 0), 0)], m.end(), special=True)
+
     for pat in _EP_PATTERNS:
         m = pat.search(stem)
         if m:
             s, e = int(m.group(1)), int(m.group(2))
             if 0 < s < 100 and 0 < e < 300:
-                return [(s, e)], m.end()
+                return ParsedName([(s, e)], m.end())
+            if s == 0 and 0 < e < 300 and pat is _EP_PATTERNS[0]:
+                return ParsedName([(0, e)], m.end(), special=True)     # "0x02 - Pilot"
 
-    return [], 0
+    return ParsedName([])
+
+
+def _parse_episode_token(stem: str) -> Tuple[List[Tuple[int, int]], int]:
+    """Return ([(season, episode), …], index just past the episode token)."""
+    parsed = _parse_name(stem)
+    return parsed.episodes, parsed.end
 
 
 def parse_episodes_from_filename(filename: str) -> List[Tuple[int, int]]:
@@ -329,8 +374,12 @@ def parse_episodes_from_filename(filename: str) -> List[Tuple[int, int]]:
       S01E01-E03       → [(1, 1), (1, 2), (1, 3)]
       S01E01E02        → [(1, 1), (1, 2)]
       1x02             → [(1, 2)]
+      S01E01a          → [(1, 1)]   (segment letter is reported by _parse_name)
+
+    Specials and extras (S00E01, S01E00, S01X01) return [].
     """
-    return _parse_episode_token(Path(filename).stem)[0]
+    parsed = _parse_name(Path(filename).stem)
+    return [] if parsed.special else parsed.episodes
 
 
 def parse_episode_from_filename(filename: str) -> Optional[Tuple[int, int]]:
@@ -368,10 +417,10 @@ def parse_title_from_filename(filename: str) -> str:
       "Show - 1x02.mkv"                              → ""
     """
     stem = Path(filename).stem
-    eps, end = _parse_episode_token(stem)
-    if not eps:
+    parsed = _parse_name(stem)
+    if not parsed.episodes:
         return ""
-    rest = stem[end:]
+    rest = stem[parsed.end:]
     # Dot/underscore-separated release names: convert separators to spaces
     if " " not in rest.strip():
         rest = re.sub(r"[._]+", " ", rest)
@@ -386,10 +435,13 @@ def _norm(text: str) -> str:
     """Normalise a title for fuzzy comparison (case, accents, punctuation)."""
     text = unicodedata.normalize("NFKD", text or "")
     text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
+    for src, dst in (("æ", "ae"), ("œ", "oe"), ("ø", "o"), ("ß", "ss"), ("½", " 1 2")):
+        text = text.replace(src, dst)
     text = text.replace("&", " and ")
     text = re.sub(r"['’`]", "", text)
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return text.strip()
+    text = re.sub(r"[^a-z0-9]+", " ", text).strip()
+    # "H.M.S. Yakko" and "HMS Yakko" should compare equal
+    return re.sub(r"\b(?:[a-z] )+[a-z]\b", lambda m: m.group(0).replace(" ", ""), text)
 
 
 def _is_generic_title(title: str) -> bool:
@@ -411,6 +463,17 @@ def _title_similarity(a: str, b: str) -> float:
     a2, b2 = _PART_SUFFIX_RE.sub("", a), _PART_SUFFIX_RE.sub("", b)
     if (a2 != a or b2 != b) and a2 and a2 == b2:
         best = max(best, 0.95)
+    if best < 0.9:
+        ta, tb = sorted(a.split()), sorted(b.split())
+        if len(ta) >= 3 and len(tb) >= 3:
+            best = max(best, difflib.SequenceMatcher(None, " ".join(ta), " ".join(tb)).ratio() * 0.95)
+    # One title wholly inside the other on word boundaries:
+    # "Man's Best Friend (The Banned Episode)" vs "Man's Best Friend",
+    # "A Cartoon (a.k.a. Untamed World)" vs "Untamed World"
+    if best < 0.85:
+        short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+        if (len(short) >= 7 or " " in short) and len(short) >= 5 and f" {short} " in f" {long_} ":
+            best = 0.85
     return best
 
 
@@ -460,7 +523,11 @@ def split_show_year(folder_name: str) -> Tuple[str, Optional[int]]:
 # ---------------------------------------------------------------------------
 # Local library scan
 # ---------------------------------------------------------------------------
+_SPECIAL_DIR_RE = re.compile(r"special|extra|short|bonus|featurette|pilot|movie|ova", re.IGNORECASE)
+
+
 def scan_local_library(root: Path) -> Dict[str, List[LocalEpisode]]:
+    """Read-only walk of the library: every video file under each show folder."""
     library: Dict[str, List[LocalEpisode]] = {}
 
     if not root.is_dir():
@@ -471,31 +538,32 @@ def scan_local_library(root: Path) -> Dict[str, List[LocalEpisode]]:
         if not show_dir.is_dir() or show_dir.name.startswith("."):
             continue
 
-        if show_dir.name.startswith("._"):
-            continue
+        episodes: List[LocalEpisode] = []
+        for dirpath, dirnames, filenames in os.walk(show_dir):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            here = Path(dirpath)
+            # Season number / "specials" status come from the nearest folder below the show
+            rel = here.relative_to(show_dir).parts
+            season_num = next((n for n in (parse_season_number(x) for x in reversed(rel)) if n is not None), None)
+            special_dir = any(_SPECIAL_DIR_RE.search(x) and parse_season_number(x) is None for x in rel)
 
-        episodes = []
-
-        for season_dir in sorted(show_dir.iterdir()):
-            if not season_dir.is_dir():
-                continue
-            season_num = parse_season_number(season_dir.name)
-            if season_num is None:
-                continue
-
-            for f in sorted(season_dir.iterdir()):
-                if f.name.startswith("._"):
+            for name in sorted(filenames):
+                if name.startswith(".") or Path(name).suffix.lower() not in VIDEO_EXTS:
                     continue
-                if f.suffix.lower() not in VIDEO_EXTS:
-                    continue
-                parsed = parse_episodes_from_filename(f.name)
-                if parsed:
-                    title = parse_title_from_filename(f.name)
+                f = here / name
+                parsed = _parse_name(f.stem)
+                title = parse_title_from_filename(name) if parsed.episodes else ""
+                if parsed.episodes and not parsed.special and not special_dir:
                     # Emit one LocalEpisode per episode number covered by the file
-                    for ep_s, ep_e in parsed:
-                        episodes.append(LocalEpisode(season=ep_s, episode=ep_e, path=f, title=title))
+                    for ep_s, ep_e in parsed.episodes:
+                        episodes.append(LocalEpisode(season=ep_s, episode=ep_e, path=f,
+                                                     title=title, part=parsed.part))
+                elif parsed.special or special_dir or season_num == 0:
+                    s_num = parsed.episodes[0][0] if parsed.episodes else (season_num or 0)
+                    episodes.append(LocalEpisode(season=s_num, episode=0, path=f,
+                                                 title=title, special=True))
                 else:
-                    episodes.append(LocalEpisode(season=season_num, episode=0, path=f))
+                    episodes.append(LocalEpisode(season=season_num or 0, episode=0, path=f))
 
         if episodes:
             library[show_dir.name] = episodes
@@ -1021,7 +1089,7 @@ def _score_titles(local_titles: list, remote: list) -> Tuple[float, int, int]:
             other = best_sim(variants, pool)
         if other >= TITLE_HIT:
             moved += 1
-        best = max(same, other * 0.7)
+        best = max(same, other * 0.85)
         total += best if max(same, other) >= TITLE_FLOOR else 0.0
     return (total / len(local_titles) if local_titles else 0.0), hits, moved
 
@@ -1032,10 +1100,16 @@ def _score_candidate(
     local_titles: list,
     folder_name: str,
     folder_year: Optional[int],
+    full_name: str = "",
 ) -> None:
     """Fill in cand.score from name, year, episode numbering and episode titles."""
     today = time.strftime("%Y-%m-%d")
     fn = _norm(folder_name)
+    if full_name and full_name != folder_name:
+        full_sim = max((difflib.SequenceMatcher(None, _norm(full_name), _norm(n)).ratio()
+                        for n in cand.names), default=0.0)
+        if full_sim >= 0.9:
+            fn, folder_year = _norm(full_name), None      # the "year" belongs to the title
     cand.name_score = max(
         (max(difflib.SequenceMatcher(None, fn, _norm(n)).ratio(),
              difflib.SequenceMatcher(None, fn, _base_title(n)).ratio()) for n in cand.names),
@@ -1047,7 +1121,7 @@ def _score_candidate(
     cand.coverage = (
         len(local_known & remote_set) / len(local_known) if local_known and remote_set else 0.0
     )
-    aired = sum(1 for ep in cand.episodes if ep.airdate and ep.airdate <= today)
+    aired = sum(1 for ep in cand.episodes if ep.is_aired(today))
     count_fit = (
         min(len(local_known), aired) / max(len(local_known), aired)
         if local_known and aired else 0.0
@@ -1074,8 +1148,10 @@ def _score_candidate(
         diff = abs(folder_year - cand.year)
         cand.year_ok = diff <= 1
         score += 0.15 if diff == 0 else 0.05 if diff == 1 else -0.25
+    # Penalise only shows *known* not to be animated — sources that don't report
+    # genres must not lose out to ones that do.
     if PREFER_ANIMATION and cand.animation is not None:
-        score += 0.08 if cand.animation else -0.08
+        score -= 0.0 if cand.animation else 0.1
     if not cand.episodes:
         score -= 0.5
     cand.score = score        # unclamped, so close calls still rank correctly
@@ -1126,7 +1202,7 @@ def identify_show(show_name: str, local: list, sources: List[str]) -> List[Candi
         cand = _pinned_candidate(*pin)
         cand.pinned = "overrides file"
         _fetch_candidate_episodes(cand)
-        _score_candidate(cand, local, local_titles, query, folder_year)
+        _score_candidate(cand, local, local_titles, query, folder_year, show_name)
         return [cand]
 
     evaluated: List[Candidate] = []
@@ -1142,7 +1218,7 @@ def identify_show(show_name: str, local: list, sources: List[str]) -> List[Candi
 
         for cand in cands:
             _fetch_candidate_episodes(cand)
-            _score_candidate(cand, local, local_titles, query, folder_year)
+            _score_candidate(cand, local, local_titles, query, folder_year, show_name)
             evaluated.append(cand)
             if _is_confident(cand):
                 break                        # no need to fetch lower-ranked results
@@ -1158,9 +1234,17 @@ def _base_title(title: str) -> str:
 
 def _same_show(a: Candidate, b: Candidate) -> bool:
     """True if two candidates are one series as listed by different sources."""
-    if a.source == b.source or _base_title(a.title) != _base_title(b.title):
+    if a.source == b.source:
         return False
-    return not (a.year and b.year) or abs(a.year - b.year) <= 2
+    same_name = _base_title(a.title) == _base_title(b.title)
+    if same_name and (not (a.year and b.year) or abs(a.year - b.year) <= 2):
+        return True
+    # Sources disagree on premiere year or spelling — compare the episode lists
+    na = {_norm(e.name) for e in a.episodes} - {""}
+    nb = {_norm(e.name) for e in b.episodes} - {""}
+    if len(na) >= 3 and len(nb) >= 3:
+        return len(na & nb) / min(len(na), len(nb)) >= 0.6
+    return False
 
 
 def _describe_match(best: Candidate, others: List[Candidate]) -> Tuple[str, str]:
@@ -1191,23 +1275,279 @@ def _describe_match(best: Candidate, others: List[Candidate]) -> Tuple[str, str]
 # ---------------------------------------------------------------------------
 # Comparison logic
 # ---------------------------------------------------------------------------
-def compare(local: list, remote: list, only_aired: bool = True) -> tuple:
-    local_set = {(ep.season, ep.episode) for ep in local if ep.episode != 0}
+def _title_parts(title: str) -> List[str]:
+    """Raw segment names of a multi-segment title ([] when it has only one)."""
+    parts = [p.strip() for p in _SEGMENT_SPLIT_RE.split(title or "") if p.strip()]
+    parts = [p for p in parts if not _is_generic_title(p)]
+    return parts if len(parts) > 1 else []
+
+
+@dataclass
+class Resolution:
+    missing: list = field(default_factory=list)        # aired RemoteEpisodes with no file
+    extra: list = field(default_factory=list)          # LocalEpisodes whose number the source lacks
+    partial: list = field(default_factory=list)        # [(RemoteEpisode, [missing segment names])]
+    unidentified: list = field(default_factory=list)   # LocalEpisodes tied to no remote episode
+    renumbered: list = field(default_factory=list)     # [(LocalEpisode, RemoteEpisode)]
+    covered: set = field(default_factory=set)          # remote slots found on disk
+    by_title: int = 0
+    by_position: int = 0                               # leftovers placed between matched neighbours
+    special_matched: set = field(default_factory=set)  # special files that matched a regular episode
+    numbering_differs: bool = False
+
+
+def resolve_episodes(local: list, remote: list) -> Resolution:
+    """Work out which remote episode(s) each local file actually is.
+
+    Files are tied to episodes by *title* first — libraries and databases often
+    number the same show differently (per segment vs per half-hour, airing vs
+    production order) — and by season/episode number only when the title gives
+    no answer and the two numbering schemes demonstrably agree.
+    """
+    res = Resolution()
     today = time.strftime("%Y-%m-%d")
 
-    missing = []
+    # ── index the remote episode names ─────────────────────────────────────
+    slot_map: Dict[Tuple[int, int], RemoteEpisode] = {}
+    names: Dict[str, List[Tuple[RemoteEpisode, int]]] = {}   # norm → [(episode, segment idx; 0 = whole)]
+    words: Dict[str, Set[str]] = {}
+    seg_names: Dict[int, List[str]] = {}                     # id(episode) → raw segment names
     for rep in remote:
-        if only_aired and rep.airdate and rep.airdate > today:
-            continue
-        if only_aired and not rep.airdate:
-            continue
-        if (rep.season, rep.episode) not in local_set:
-            missing.append(rep)
+        slot_map.setdefault((rep.season, rep.episode), rep)
+        parts = _title_parts(rep.name)
+        if parts:
+            seg_names[id(rep)] = parts
+        for idx, raw in enumerate([rep.name] + parts):
+            n = _norm(raw)
+            if not n or _GENERIC_TITLE_RE.match(n):
+                continue
+            names.setdefault(n, []).append((rep, idx))
+            for w in n.split():
+                if len(w) > 3:
+                    words.setdefault(w, set()).add(n)
 
-    remote_set = {(ep.season, ep.episode) for ep in remote}
-    extra = [ep for ep in local if ep.episode != 0 and (ep.season, ep.episode) not in remote_set]
+    def pick(hits: list, slots: List[Tuple[int, int]]) -> Tuple[RemoteEpisode, int, float]:
+        seasons = {s for s, _ in slots}
+        # Prefer the same number, then the same season, then whole-title, then closest
+        hits.sort(key=lambda x: (
+            (x[1][0].season, x[1][0].episode) not in slots,
+            x[1][0].season not in seasons,
+            x[1][1] != 0,
+            -x[0],
+        ))
+        return hits[0][1][0], hits[0][1][1], hits[0][0]
 
-    return missing, extra
+    long_names = sorted((n for n in names if len(n) >= 6), key=len, reverse=True)
+
+    def contained(title: str, slots: List[Tuple[int, int]]) -> List[Tuple[RemoteEpisode, int]]:
+        """Every remote episode whose name appears inside a local title.
+
+        Handles files that bundle segments however they are written:
+        "A, B, and C", "A + B", "A B" (no separator at all).
+        """
+        rest = f" {title} "
+        out: List[Tuple[RemoteEpisode, int]] = []
+        for n in long_names:
+            if f" {n} " in rest:
+                rep, idx, _ = pick([(1.0, h) for h in names[n]], slots)
+                out.append((rep, idx))
+                rest = rest.replace(f" {n} ", " | ", 1)
+        if out:
+            # Whatever is left between the matched names may be a misspelt segment
+            for chunk in rest.split("|"):
+                chunk = re.sub(r"^(?:and|the) | and$", "", chunk.strip()).strip()
+                if len(chunk) >= 5:
+                    hit = find(chunk, slots)
+                    if hit and (hit[0], hit[1]) not in out:
+                        out.append((hit[0], hit[1]))
+        return out
+
+    def find(title: str, slots: List[Tuple[int, int]]) -> Optional[Tuple[RemoteEpisode, int, float]]:
+        """Best remote (episode, segment idx, similarity) for a normalised local title."""
+        if title in names:
+            hits = [(1.0, h) for h in names[title]]
+        else:
+            pool: Set[str] = set()
+            for w in title.split():
+                pool |= words.get(w, set())
+            hits = []
+            for n in pool:
+                sim = _title_similarity(title, n)
+                if sim >= TITLE_HIT:
+                    hits += [(sim, h) for h in names[n]]
+            if not hits:
+                # Misspellings share no whole word ("Insomaniac Ren" / "Insomniac Ren")
+                sm = difflib.SequenceMatcher(None, "", title)
+                for n in names:
+                    if n in pool:
+                        continue
+                    sm.set_seq1(n)
+                    if sm.real_quick_ratio() >= TITLE_HIT and sm.quick_ratio() >= TITLE_HIT:
+                        sim = _title_similarity(title, n)
+                        if sim >= TITLE_HIT:
+                            hits += [(sim, h) for h in names[n]]
+        if not hits:
+            return None
+        return pick(hits, slots)
+
+    # ── group local episodes by file ───────────────────────────────────────
+    files: Dict[Path, List[LocalEpisode]] = {}
+    special_files: Dict[Path, LocalEpisode] = {}
+    for ep in local:
+        if ep.episode != 0:
+            files.setdefault(ep.path, []).append(ep)
+        elif ep.special and not _is_generic_title(ep.title):
+            special_files.setdefault(ep.path, ep)
+
+    def title_claims(title: str, slots: List[Tuple[int, int]]) -> List[Tuple[RemoteEpisode, int]]:
+        norm = _norm(title)
+        whole = find(norm, slots)
+        if whole and whole[2] > 0.86:              # a real match, not mere containment
+            return [(whole[0], whole[1])]
+        inside = contained(norm, slots)
+        if inside:
+            return inside
+        if whole:
+            return [(whole[0], whole[1])]
+        # "A & B" / "A + B": each segment may be its own episode in the database
+        found = []
+        for part in _title_parts(title):
+            hit = find(_norm(part), slots)
+            if hit and (hit[0], hit[1]) not in found:
+                found.append((hit[0], hit[1]))
+        return found
+
+    claims: Dict[Path, List[Tuple[RemoteEpisode, int]]] = {}
+    for path, eps in files.items():
+        if _is_generic_title(eps[0].title):
+            continue
+        found = title_claims(eps[0].title, [(e.season, e.episode) for e in eps])
+        if found:
+            claims[path] = found
+
+    # Do the two numbering schemes agree where titles let us check?
+    agree = sum(
+        1 for path, hits in claims.items()
+        if any((r.season, r.episode) in {(e.season, e.episode) for e in files[path]} for r, _ in hits)
+    )
+    numbers_trusted = not claims or agree / len(claims) >= 0.5
+    res.by_title = len(claims)
+    res.numbering_differs = not numbers_trusted
+
+    full: Set[int] = set()                    # id(remote) covered completely
+    segs: Dict[int, Set[int]] = {}            # id(remote) → segment idxs covered
+    by_id = {id(r): r for r in remote}
+    title_claimed = {id(r) for hits in claims.values() for r, _ in hits}
+
+    def cover(rep: RemoteEpisode, idx: int) -> None:
+        if idx == 0:
+            full.add(id(rep))
+        else:
+            segs.setdefault(id(rep), set()).add(idx)
+
+    for path, eps in files.items():
+        own_slots = [(e.season, e.episode) for e in eps]
+        hits = claims.get(path)
+        if hits:
+            for rep, idx in hits:
+                cover(rep, idx)
+                if (rep.season, rep.episode) not in own_slots:
+                    res.renumbered.append((eps[0], rep))
+            # A multi-episode file whose title matched one of its own numbers
+            # covers its other numbers too ("S07E14-E15 - Two-Parter")
+            if len(own_slots) > 1 and any((r.season, r.episode) in own_slots for r, _ in hits):
+                for slot in own_slots:
+                    rep = slot_map.get(slot)
+                    if rep is not None and id(rep) not in title_claimed:
+                        cover(rep, 0)
+            continue
+
+        if not numbers_trusted:
+            res.unidentified.append(eps[0])
+            continue
+        has_title = not _is_generic_title(eps[0].title)
+        for ep in eps:
+            rep = slot_map.get((ep.season, ep.episode))
+            if rep is None:
+                res.extra.append(ep)
+            elif has_title and id(rep) in title_claimed:
+                # Its number belongs to an episode another file matched by title
+                res.unidentified.append(ep)
+            else:
+                cover(rep, 0)
+
+    # A file filed as a special/extra locally may be a regular episode in the
+    # database (pilots, holiday specials): let its title claim one too.
+    for path, ep in special_files.items():
+        for rep, idx in title_claims(ep.title, []):
+            if id(rep) not in full:
+                cover(rep, idx)
+                res.renumbered.append((ep, rep))
+                res.special_matched.add(path)
+
+    # ── Place leftover files by position ───────────────────────────────────
+    # A file whose title matched nothing (an alternate title, say) sits between
+    # two files that did match; if exactly as many unclaimed episodes lie between
+    # those two in the database, the leftovers can only be those episodes.
+    if res.unidentified and claims:
+        order = sorted(remote, key=lambda r: (r.season, r.episode))
+        pos = {id(r): i for i, r in enumerate(order)}
+        ordered_files = sorted(files, key=lambda p: (files[p][0].season, files[p][0].episode,
+                                                     files[p][0].part, p.name))
+        pending = {e.path for e in res.unidentified}
+
+        def is_free(r: RemoteEpisode) -> bool:
+            return id(r) not in full and id(r) not in segs
+
+        i = 0
+        while i < len(ordered_files):
+            if ordered_files[i] not in pending:
+                i += 1
+                continue
+            j = i
+            while j < len(ordered_files) and ordered_files[j] in pending:
+                j += 1
+            run = ordered_files[i:j]
+            season = files[run[0]][0].season
+            if all(files[p][0].season == season for p in run):
+                in_season = [pos[id(r)] for r in order if r.season == season]
+                lo = (in_season[0] - 1) if in_season else None
+                hi = (in_season[-1] + 1) if in_season else None
+                prev_hits = claims.get(ordered_files[i - 1]) if i > 0 else None
+                next_hits = claims.get(ordered_files[j]) if j < len(ordered_files) else None
+                if prev_hits and lo is not None:
+                    lo = max(lo, max(pos[id(r)] for r, _ in prev_hits))
+                if next_hits and hi is not None:
+                    hi = min(hi, min(pos[id(r)] for r, _ in next_hits))
+                if lo is not None and hi is not None and (prev_hits or next_hits):
+                    gap = [r for r in order[lo + 1:hi] if is_free(r)]
+                    if gap and len(gap) == len(run):
+                        for path, rep in zip(run, gap):
+                            cover(rep, 0)
+                            res.renumbered.append((files[path][0], rep))
+                            res.by_position += 1
+                            pending.discard(path)
+            i = j
+        res.unidentified = [e for e in res.unidentified if e.path in pending]
+
+    for rep in remote:
+        rid = id(rep)
+        got = segs.get(rid, set())
+        want = seg_names.get(rid, [])
+        if rid in full or (got and len(got) >= len(want)):
+            res.covered.add((rep.season, rep.episode))
+        elif got:
+            res.covered.add((rep.season, rep.episode))
+            res.partial.append((rep, [n for i, n in enumerate(want, 1) if i not in got]))
+        elif rep.is_aired(today):
+            res.missing.append(rep)
+    return res
+
+
+def compare(local: list, remote: list, only_aired: bool = True) -> tuple:
+    """Legacy wrapper: (missing, extra) from resolve_episodes()."""
+    res = resolve_episodes(local, remote)
+    return res.missing, res.extra
 
 
 # ---------------------------------------------------------------------------
@@ -1255,7 +1595,19 @@ def process_show(show_name: str, local_eps: list, sources: List[str]) -> ShowRep
             for c in others
         ):
             matched_title = f"{matched_title} ({best.year})"
-        missing, extra = compare(local_eps, best.episodes)
+        # Undated episodes of a finished show did air; databases just lack the date
+        ended = bool(re.search(r"ended|cancel", best.status or "", re.IGNORECASE))
+        for rep in best.episodes:
+            if not rep.airdate:
+                rep.assume_aired = ended
+        res = resolve_episodes(local_eps, best.episodes)
+        if res.special_matched:
+            local_eps = [
+                LocalEpisode(e.season, e.episode, e.path, e.title, e.part, special=True, resolved=True)
+                if e.path in res.special_matched else e
+                for e in local_eps
+            ]
+        missing, extra = res.missing, res.extra
         tvmaze_id = next((c.series_id for c in candidates if c.source == "tvmaze"
                           and (c is best or _same_show(c, best))), None)
         return ShowReport(
@@ -1272,6 +1624,12 @@ def process_show(show_name: str, local_eps: list, sources: List[str]) -> ShowRep
             source_used=best.source,
             source_id=best.series_id,
             source_url=best.url,
+            partial=res.partial,
+            unidentified=res.unidentified,
+            renumbered=res.renumbered,
+            covered=res.covered,
+            by_title=res.by_title,
+            numbering_differs=res.numbering_differs,
             match_confidence=confidence,
             match_note=note,
             match_flag=flag,
@@ -1346,30 +1704,28 @@ def format_text(reports: list, missing_only: bool) -> str:
             if alts:
                 lines.append(f"      {_dim('Also considered: ' + alts)}")
 
-        local_count = len({(e.season, e.episode) for e in report.local_episodes if e.episode != 0})
+        local_count = len({(e.season, e.episode, e.part) for e in report.local_episodes if e.episode != 0})
         _today = time.strftime("%Y-%m-%d")
-        remote_count = sum(1 for e in report.remote_episodes if e.airdate and e.airdate <= _today)
+        remote_count = sum(1 for e in report.remote_episodes if e.is_aired(_today))
         lines.append(
             f"    Local: {local_count} episodes  |  "
             f"{source_label} (aired): {remote_count} episodes"
         )
 
-        if not report.missing and not report.extra:
+        if not report.missing and not report.partial:
             lines.append(f"    {_green('✓ All aired episodes present')}")
-        else:
+        if True:  # detail lines
             if report.missing:
                 by_season: dict = {}
                 for ep in report.missing:
                     by_season.setdefault(ep.season, []).append(ep)
 
-                local_seasons_with_eps = {
-                    ep.season for ep in report.local_episodes if ep.episode != 0
-                }
+                local_seasons_with_eps = {s for s, _ in report.covered}
 
                 today = time.strftime("%Y-%m-%d")
                 aired_by_season: dict = {}
                 for ep in report.remote_episodes:
-                    if ep.airdate and ep.airdate <= today:
+                    if ep.is_aired(today):
                         aired_by_season[ep.season] = aired_by_season.get(ep.season, 0) + 1
 
                 for s in sorted(by_season):
@@ -1393,6 +1749,26 @@ def format_text(reports: list, missing_only: bool) -> str:
                     for e in sorted(report.extra, key=lambda x: (x.season, x.episode))
                 )
                 lines.append(f"    {_yellow('?')} Extra (not in {source_label}): {_yellow(ep_list)}")
+
+            for rep, segs in report.partial:
+                lines.append(
+                    f"    {_yellow('◐')} Partial {_yellow(_season_ep(rep))}: missing segment "
+                    + ", ".join(f'"{n}"' for n in segs)
+                )
+            if report.unidentified:
+                names = sorted({e.path.name for e in report.unidentified})
+                shown = ", ".join(names[:5]) + (f", … +{len(names) - 5} more" if len(names) > 5 else "")
+                lines.append(f"    {_yellow('?')} {len(names)} file(s) not matched to any episode: {_dim(shown)}")
+            unparsed = sorted({e.path.name for e in report.local_episodes if e.episode == 0 and not e.special})
+            if unparsed:
+                lines.append(f"    {_yellow('?')} {len(unparsed)} file(s) with no recognisable episode number")
+            specials = {e.path for e in report.local_episodes if e.special and not e.resolved}
+            if specials:
+                lines.append(f"    {_dim(f'· {len(specials)} special(s)/extra(s) on disk — not checked')}")
+            if report.renumbered:
+                lines.append(
+                    f"    {_dim(f'· {len(report.renumbered)} file(s) matched by episode title — numbered differently from {source_label}')}"
+                )
 
         lines.append("")
 
@@ -1424,6 +1800,18 @@ def format_json(reports: list) -> str:
             "extra": [
                 {"season": e.season, "episode": e.episode, "path": str(e.path)}
                 for e in r.extra
+            ],
+            "partial": [
+                {"season": rep.season, "episode": rep.episode, "name": rep.name, "missing_segments": segs}
+                for rep, segs in r.partial
+            ],
+            "unidentified": sorted({str(e.path) for e in r.unidentified}),
+            "unparsed": sorted({str(e.path) for e in r.local_episodes if e.episode == 0 and not e.special}),
+            "specials": sorted({str(e.path) for e in r.local_episodes if e.special and not e.resolved}),
+            "numbering_differs": r.numbering_differs,
+            "matched_by_title": [
+                {"path": str(loc.path), "season": rep.season, "episode": rep.episode, "name": rep.name}
+                for loc, rep in r.renumbered
             ],
         }
     return json.dumps([rep_to_dict(r) for r in reports], indent=2)
@@ -1695,13 +2083,16 @@ def format_html(reports: list, missing_only: bool, meta: Optional[dict] = None) 
     today = time.strftime("%Y-%m-%d")
 
     def aired_count(r) -> int:
-        return sum(1 for e in r.remote_episodes if e.airdate and e.airdate <= today)
+        return sum(1 for e in r.remote_episodes if e.is_aired(today))
 
     def known(r) -> set:
-        return {(e.season, e.episode) for e in r.local_episodes if e.episode != 0}
+        return {(e.season, e.episode, e.part) for e in r.local_episodes if e.episode != 0}
 
     def unparsed(r) -> List[str]:
-        return sorted({e.path.name for e in r.local_episodes if e.episode == 0})
+        return sorted({e.path.name for e in r.local_episodes if e.episode == 0 and not e.special})
+
+    def specials(r) -> List[str]:
+        return sorted({e.path.name for e in r.local_episodes if e.special and not e.resolved})
 
     ok_count = sum(1 for r in reports if r.ok)
     issue_count = len(reports) - ok_count
@@ -1772,7 +2163,7 @@ def format_html(reports: list, missing_only: bool, meta: Optional[dict] = None) 
             by_season: Dict[int, list] = {}
             for ep in r.missing:
                 by_season.setdefault(ep.season, []).append(ep)
-            have_seasons = {s for s, _ in known(r)}
+            have_seasons = {s for s, _ in r.covered}
 
             # Partially-present seasons: list the gaps as episode ranges
             for s in sorted(by_season):
@@ -1810,7 +2201,28 @@ def format_html(reports: list, missing_only: bool, meta: Optional[dict] = None) 
             parts.append(f'<div class="has-tip" data-tip="{_h(tip)}"><span class="extra-q">?</span>'
                          f'{len(files)} file{"s" if len(files) != 1 else ""} with no recognisable '
                          f'episode number</div>')
-        if not r.missing:
+        for rep, missing_segs in r.partial:
+            tip = f"{rep.name}\nOn disk: only part of this episode.\nMissing: " + ", ".join(missing_segs)
+            parts.append(f'<div class="has-tip" data-tip="{_h(tip)}"><span class="extra-q">◐</span>'
+                         f'Partial <strong>S{rep.season:02d}E{rep.episode:02d}</strong>: missing segment '
+                         f'{_h(", ".join(missing_segs))}</div>')
+        if r.unidentified:
+            un = sorted({e.path.name for e in r.unidentified})
+            tip = "\n".join(un[:15]) + (f"\n… and {len(un) - 15} more" if len(un) > 15 else "")
+            parts.append(f'<div class="has-tip" data-tip="{_h(tip)}"><span class="extra-q">?</span>'
+                         f'{len(un)} file{"s" if len(un) != 1 else ""} not matched to any episode</div>')
+        if r.renumbered:
+            parts.append(f'<div class="dim has-tip" data-tip="These files were tied to episodes by their titles '
+                         f'because your numbering differs from {_h(source_label(r.source_used))}&#39;s '
+                         f'(for example per-segment vs per-episode numbers). Expand the show to see the mapping.">'
+                         f'ⓘ {len(r.renumbered)} file{"s" if len(r.renumbered) != 1 else ""} matched by title, '
+                         f'numbered differently</div>')
+        sp = specials(r)
+        if sp:
+            tip = "\n".join(sp[:15]) + (f"\n… and {len(sp) - 15} more" if len(sp) > 15 else "")
+            parts.append(f'<div class="dim has-tip" data-tip="{_h(tip)}">ⓘ {len(sp)} special'
+                         f'{"s" if len(sp) != 1 else ""}/extra{"s" if len(sp) != 1 else ""} on disk — not checked</div>')
+        if not r.missing and not r.partial:
             parts.insert(0, '<div class="all-ok">✓ All aired episodes present</div>')
         return "\n".join(parts)
 
@@ -1859,22 +2271,40 @@ def format_html(reports: list, missing_only: bool, meta: Optional[dict] = None) 
         # ── On disk ──────────────────────────────────────────────────────────
         d = []
         by_season: Dict[int, set] = {}
+        file_count: Dict[int, set] = {}
         dirs: Dict[int, set] = {}
         for e in r.local_episodes:
             if e.episode == 0:
                 continue
             by_season.setdefault(e.season, set()).add(e.episode)
+            file_count.setdefault(e.season, set()).add(e.path)
             dirs.setdefault(e.season, set()).add(str(e.path.parent))
-        aired_by_season: Dict[int, int] = {}
-        for e in r.remote_episodes:
-            if e.airdate and e.airdate <= today:
-                aired_by_season[e.season] = aired_by_season.get(e.season, 0) + 1
         for s in sorted(by_season):
             tags = " ".join(f'<span class="ep-tag have">{ep_label(a, b)}</span>' for a, b in _runs(by_season[s]))
-            of = f' <span class="dim">of {aired_by_season[s]}</span>' if s in aired_by_season else ""
+            n_files = len(file_count[s])
             paths = "<br>".join(_h(p) for p in sorted(dirs[s]))
-            d.append(f'<li><strong>S{s:02d}</strong> · {len(by_season[s])}{of} · {tags}'
+            d.append(f'<li><strong>S{s:02d}</strong> · {n_files} file{"s" if n_files != 1 else ""} · {tags}'
                      f'<div class="path">{paths}</div></li>')
+        if r.renumbered:
+            rows = "<br>".join(
+                f'{_h(loc.path.stem)} <span class="dim">→</span> S{rep.season:02d}E{rep.episode:02d} {_h(rep.name)}'
+                for loc, rep in sorted(r.renumbered, key=lambda x: (x[1].season, x[1].episode))[:80]
+            )
+            more = f"<br>… and {len(r.renumbered) - 80} more" if len(r.renumbered) > 80 else ""
+            d.append(f'<li><span class="dim">Matched by title to a different number on '
+                     f'{_h(source_label(r.source_used))}:</span><div class="path">{rows}{more}</div></li>')
+        un = sorted({e.path.name for e in r.unidentified})
+        if un:
+            shown = "<br>".join(_h(f) for f in un[:20])
+            more = f"<br>… and {len(un) - 20} more" if len(un) > 20 else ""
+            d.append(f'<li><span class="warn">Not matched to any episode:</span>'
+                     f'<div class="path">{shown}{more}</div></li>')
+        sp = specials(r)
+        if sp:
+            shown = "<br>".join(_h(f) for f in sp[:20])
+            more = f"<br>… and {len(sp) - 20} more" if len(sp) > 20 else ""
+            d.append(f'<li><span class="dim">Specials / extras (not checked):</span>'
+                     f'<div class="path">{shown}{more}</div></li>')
         files = unparsed(r)
         if files:
             shown = "<br>".join(_h(f) for f in files[:20])
@@ -2112,6 +2542,10 @@ def main():
              "(use for a cartoon-only library)"
     )
     parser.add_argument(
+        "--only", action="append", default=[], metavar="TEXT",
+        help="Only scan show folders whose name contains TEXT (case-insensitive). Repeatable."
+    )
+    parser.add_argument(
         "--overrides", default=None, metavar="FILE",
         help=f"JSON file pinning folders to show IDs, e.g. "
              f'{{"House of Cards": "tvdb:79861"}}. '
@@ -2210,6 +2644,10 @@ def main():
 
     library = scan_local_library(root)
     unused = [name for name in OVERRIDES if name not in library]
+    if args.only:
+        wanted = [t.lower() for t in args.only]
+        library = {k: v for k, v in library.items() if any(t in k.lower() for t in wanted)}
+        unused = []
     for name in unused:
         print(f"Warning: override for {name!r} matches no show folder", file=sys.stderr)
     print(f"Found {len(library)} show directories", file=sys.stderr)

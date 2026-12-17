@@ -66,6 +66,7 @@ python3 tv-scanner.py /path/to/tv/root [options]
 | `--tmdb-apikey PATH` | unset | Path to file containing a TMDB API key or read access token |
 | `--prefer-animation` | off | Favour animated series when choosing between candidates — use for a cartoon-only library |
 | `--no-color` | off | Disable ANSI colour output |
+| `--only TEXT` | — | Only scan show folders whose name contains `TEXT` (repeatable) |
 | `--overrides FILE` | `~/.config/tv-scanner/overrides.json` | JSON file pinning folders to show IDs (see below) |
 | `--cache-ttl HOURS` | `24` | How long cached API responses stay fresh |
 | `--cache-dir DIR` | `~/.cache/tv-scanner` | Where API responses are cached |
@@ -185,6 +186,27 @@ tv-scanner only ever *reads* your media library. It never creates, renames, move
 
 API responses (searches and episode lists) are cached on disk for 24 hours, so re-running a scan is near-instant and makes almost no network requests. The run summary shows how many requests were fetched vs. served from cache. Use `--refresh` after new episodes air if you don't want to wait for the cache to expire, `--cache-ttl` to change the lifetime, or `--no-cache` to bypass it. API keys and tokens are never written to the cache.
 
+## How files are matched to episodes
+
+Once a show is identified, each file is tied to the database episode it actually *is* — by title first, and by season/episode number only as a fallback. Libraries and databases frequently number the same cartoon differently, so numbers alone are unreliable:
+
+| Your files | The database | What the scanner does |
+|---|---|---|
+| `S01E01a - Stimpy's Big Day`, `S01E01b - The Big Shot` (one number per half-hour, a letter per segment) | `S01E01 Stimpy's Big Day`, `S01E02 The Big Shot` (one number per segment) | Matches each file to its segment by title |
+| `S01E01 - De-Zanitized, The Monkey Song, and Nighty-Night Toon` (segments bundled in one file) | Three separate episodes | Finds every database episode named inside the filename, whatever separates them (`,` `and` `&` `+` or nothing) |
+| One file per segment | `Dee Dee's Room / Star Spangled Sidekicks` (combined) | Both files count toward the one episode; if only some segments are on disk it is reported as **partial**, naming the missing segment |
+| `Man's Best Friend (The 'Banned' Episode)`, `To Salve and Not to Salve`, `Insomaniac Ren` | `Man's Best Friend`, `To Salve and Salve Not!`, `Insomniac Ren` | Tolerates extra qualifiers, word order and misspellings |
+| `Stimpy's First Fart` (an alternate title) | `Son of Stimpy` | No title match — but it sits between two matched files with exactly one unclaimed episode between them, so it is placed by position |
+| `S01E00 - Pilot`, `0x02 - …`, files in `Specials/` or `Extras/` | Often a regular episode, often absent | Matched by title if the database lists it as a regular episode; otherwise counted as a special and not checked |
+
+Number-based matching is used only when titles are absent or unhelpful **and** the titles that did match show your numbering agrees with the database's. When the numbering demonstrably differs, a file whose title matches nothing is listed as "not matched to any episode" rather than being credited to whatever episode happens to share its number.
+
+The report says how many files were matched by title under a different number; expand the show in the HTML report to see the full file → episode mapping.
+
+Episodes with no air date are treated as aired when the show has ended (databases often lack dates for old cartoons), and as unaired otherwise.
+
+`--only TEXT` restricts a run to show folders whose name contains `TEXT` — handy for checking one show.
+
 ## Directory structure expected
 
 ```text
@@ -200,12 +222,12 @@ TV Root/
 └── …
 ```
 
-Season folder names are flexible — `Season 1`, `S01`, `s1`, `Season_01`, `1` all parse correctly.
-Episode filenames are parsed by common patterns like `S01E02`, `S01E01-E03`, `S01E01E02`, and `1x02`.
+Every video file under a show folder is read, at any depth — including loose files and folders such as `Specials` or `Extras`. Season folder names are flexible — `Season 1`, `S01`, `s1`, `Season_01`, `1` all parse correctly.
+Episode filenames are parsed by common patterns like `S01E02`, `S01E02a` (segment letter), `S01E01-E03`, `S01E01E02`, and `1x02`. `S00E…`, `S01E00`, `S01X01` and `0x01` are treated as specials/extras.
 
 ## Notes
 
 - Only aired episodes are checked by default.
-- Specials / non-regular episode types are excluded.
+- Database specials are excluded from the missing check; specials on disk are matched by title where the database lists them as regular episodes.
 - AppleDouble sidecar files like `._Episode.mkv` are ignored.
 - If a show is matched to the wrong series, pin it in the overrides file — no need to rename anything in the library.
