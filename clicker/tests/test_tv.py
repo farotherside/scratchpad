@@ -62,6 +62,18 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(q.get_nowait(), {"event": "clicker-tv", "state": "standby"})
         self.assertTrue(m.cec_works)
 
+    def test_waits_long_enough_for_a_waking_tv(self):
+        # A TV that is just waking up took 1.7 s to answer; cec-ctl's own
+        # default is to give up after 1 s.
+        cec = FakeCec(REPLY_ON)
+        TvMonitor("/dev/cec0", Queue(), 3, run=cec).query()
+        args = cec.calls[0]
+        self.assertGreaterEqual(int(args[args.index("--timeout") + 1]), 2500)
+
+    def test_checks_every_few_seconds_by_default(self):
+        from clicker.config import Config
+        self.assertLessEqual(Config().cec_poll_seconds, 5)
+
     def test_switch_input(self):
         cec = FakeCec(REPLY_ON)
         m = TvMonitor("/dev/cec0", Queue(), 20, run=cec)

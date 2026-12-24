@@ -1,8 +1,8 @@
 """Follow the TV's power state over HDMI-CEC, using cec-ctl (v4l-utils).
 
 The TV is switched on and off with its own remote, so the Pi has to find out
-for itself. A background thread asks the TV for its power status every so
-often (and a few times in quick succession after its power button is seen),
+for itself. A background thread asks the TV for its power status every few
+seconds (and a few times in quick succession after its power button is seen),
 and posts {"event": "clicker-tv", "state": "on" | "standby"} to the player.
 """
 
@@ -24,6 +24,9 @@ PHYS_RE = re.compile(r"Physical Address\s*:\s*([0-9a-f]\.[0-9a-f]\.[0-9a-f]\.[0-
 # After the TV's power button: TVs take a few seconds to change state.
 POKE_DELAYS = (2.0, 6.0, 12.0)
 TV, BROADCAST = 0, 15
+# How long to wait for the TV's answer. cec-ctl's default is 1 s, but a TV
+# that is just waking up can take nearly 2 s to answer.
+REPLY_TIMEOUT_MS = 3000
 
 
 def parse_power_status(text: str) -> Optional[str]:
@@ -82,7 +85,8 @@ class TvMonitor:
 
     def query(self) -> Optional[str]:
         state = parse_power_status(self.run(
-            ["-d", self.device, "--to", str(TV), "--give-device-power-status"]))
+            ["-d", self.device, "--timeout", str(REPLY_TIMEOUT_MS),
+             "--to", str(TV), "--give-device-power-status"]))
         if state is not None and not self.cec_works:
             log.info("TV answers over HDMI-CEC; following its power state")
             self.cec_works = True
