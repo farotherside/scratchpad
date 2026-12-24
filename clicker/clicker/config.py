@@ -42,6 +42,10 @@ DEFAULT_AUDIO_FILTER = "loudnorm=I=-20:TP=-2:LRA=7,aresample=48000"
 @dataclass
 class Config:
     channels_dir: str = "channels"
+    # More channels folders, played together with channels_dir: the same
+    # channel number in several folders is one channel. Folders that aren't
+    # there (a USB drive that's unplugged) are skipped.
+    extra_channels_dirs: List[str] = field(default_factory=list)
     # Where the settings menu looks for other channels folders. On the Pi,
     # USB drives are mounted under /run/media/system.
     media_search_dirs: List[str] = field(
@@ -116,6 +120,16 @@ class Config:
         return Path(self.channels_dir).expanduser()
 
     @property
+    def channels_paths(self) -> List[Path]:
+        """channels_dir first, then the extra folders, without repeats."""
+        out: List[Path] = []
+        for d in [self.channels_dir] + list(self.extra_channels_dirs):
+            p = Path(d).expanduser()
+            if p not in out:
+                out.append(p)
+        return out
+
+    @property
     def state_path(self) -> Optional[Path]:
         return Path(self.state_dir).expanduser() if self.state_dir else None
 
@@ -130,7 +144,7 @@ class Config:
 
 # Settings changed from the TV's menu. They're saved separately from the
 # config file (which the player can't write on the Pi) and win over it.
-SETTINGS_TYPES = {"channels_dir": str, "normalize_audio": bool}
+SETTINGS_TYPES = {"channels_dir": str, "extra_channels_dirs": list, "normalize_audio": bool}
 
 
 def settings_path(cfg: Config) -> Path:
@@ -146,7 +160,10 @@ def apply_settings(cfg: Config, path: Path) -> Dict[str, object]:
     for key, typ in SETTINGS_TYPES.items():
         if key not in data:
             continue
-        if isinstance(data[key], typ):
+        ok = isinstance(data[key], typ)
+        if ok and typ is list:
+            ok = all(isinstance(v, str) for v in data[key])
+        if ok:
             setattr(cfg, key, data[key])
             applied[key] = data[key]
         else:
@@ -192,6 +209,9 @@ def load_config(path: Optional[str]) -> Config:
             merged.update(value)
             value = merged
         setattr(cfg, key, value)
+    if not (isinstance(cfg.extra_channels_dirs, list)
+            and all(isinstance(d, str) for d in cfg.extra_channels_dirs)):
+        raise ValueError("%s: extra_channels_dirs must be a list of folders" % path)
     if not (0 <= cfg.volume_min <= cfg.volume_default <= cfg.volume_max <= 100):
         raise ValueError("%s: need 0 <= volume_min <= volume_default <= volume_max <= 100" % path)
     bad = set(cfg.ir_codes) - IR_ACTIONS

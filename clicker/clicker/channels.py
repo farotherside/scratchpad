@@ -15,7 +15,7 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 log = logging.getLogger(__name__)
 
@@ -140,11 +140,17 @@ class Position:
 
 
 class Channel:
+    """A numbered channel. Usually one folder; with several channels folders,
+    every folder with this number, played together as one channel."""
+
     def __init__(self, number: int, path: Path, state_path: Path,
-                 folder_name: Optional[str] = None):
+                 folder_name: Optional[str] = None, more_paths: Sequence[Path] = ()):
         self.number = number
         self.path = path
+        self.paths = [path] + list(more_paths)
         self.state_path = state_path
+        # Where each file found by files() lives.
+        self._where: Dict[str, Path] = {}
         info = read_json(path / CHANNEL_INFO_FILENAME) or {}
         name = info.get("name")
         # channel.json's name wins over the one in the folder name.
@@ -160,8 +166,11 @@ class Channel:
 
     def files(self) -> List[str]:
         """Playable files in this channel, in play order, as paths relative to
-        the channel folder ("Show/Season 1/S01E01.mkv"). Rescanned every call."""
+        the channel folder ("Show/Season 1/S01E01.mkv"). Rescanned every call.
+        With several folders, the same relative path in two of them is one
+        file (the first folder's copy)."""
         found: List[str] = []
+        where: Dict[str, Path] = {}
 
         def walk(path: Path, prefix: str, depth: int) -> None:
             try:
@@ -177,12 +186,24 @@ class Channel:
                         if depth < MAX_DEPTH:
                             walk(Path(e.path), prefix + e.name + "/", depth + 1)
                     elif os.path.splitext(e.name)[1].lower() in VIDEO_EXTENSIONS and e.is_file():
-                        found.append(prefix + e.name)
+                        rel = prefix + e.name
+                        if rel not in where:
+                            where[rel] = root
+                            found.append(rel)
                 except OSError:
                     pass
 
-        walk(self.path, "", 1)
+        for root in self.paths:
+            walk(root, "", 1)
+        self._where = where
         return sorted(drop_duplicates(found), key=play_key)
+
+    def full_path(self, rel: str) -> Path:
+        """Where a file from files() is on disk."""
+        root = self._where.get(rel)
+        if root is None:
+            root = next((p for p in self.paths if (p / rel).exists()), self.path)
+        return root / rel
 
     def load_position(self, files: List[str]) -> Position:
         """Saved position, adjusted to the files that exist now."""
@@ -306,10 +327,16 @@ class ChannelSet:
     its own, so switching between folders (say, a USB stick and the SD card)
     doesn't mix up where each channel 3 was."""
 
-    def __init__(self, root: Path, state_dir: Optional[Path] = None):
-        self.root = root
+    def __init__(self, roots: Union[Path, Sequence[Path]], state_dir: Optional[Path] = None):
+        if isinstance(roots, (str, os.PathLike)):
+            roots = [roots]
+        self.roots = [Path(r) for r in roots] or [Path(".")]
+        # The first folder is the main one: its state subfolder holds every
+        # channel's place, so adding a folder keeps them.
+        self.root = self.roots[0]
         self.state_dir = state_dir
-        self.folder_state_dir = state_dir / folder_key(root) if state_dir is not None else None
+        self.folder_state_dir = state_dir / folder_key(self.root) if state_dir is not None else None
+        self._unreadable: Set[Path] = set()
 
     def _state_path(self, number: int, path: Path) -> Path:
         if self.folder_state_dir is not None:
@@ -329,26 +356,45 @@ class ChannelSet:
             os.replace(f, self.folder_state_dir / f.name)
         log.info("Moved %d channel state files into %s", len(old), self.folder_state_dir)
 
-    def scan(self) -> List[Channel]:
+    def _channel_dirs(self, root: Path) -> Dict[int, Tuple[Path, Optional[str]]]:
+        """number -> (folder, name) for one channels folder."""
         try:
-            entries = list(os.scandir(self.root))
+            entries = list(os.scandir(root))
         except OSError as e:
-            log.error("Cannot read channels folder %s: %s", self.root, e)
-            return []
+            # A USB drive that isn't plugged in: say so once, not every scan.
+            if root not in self._unreadable:
+                self._unreadable.add(root)
+                log.warning("Cannot read channels folder %s: %s", root, e)
+            return {}
+        self._unreadable.discard(root)
         found = []
         for e in entries:
             if is_channel_dir(e):
                 number, name = parse_channel_dir(e.name)
-                path = Path(e.path)
-                found.append(Channel(number, path, self._state_path(number, path), name))
-        found.sort(key=lambda c: (c.number, natural_key(c.path.name)))
-        # "01" and "Channel 1 - News" would both be channel 1; keep the first.
-        unique, seen = [], set()
-        for c in found:
-            if c.number not in seen:
-                seen.add(c.number)
-                unique.append(c)
-        return unique
+                found.append((number, natural_key(e.name), Path(e.path), name))
+        found.sort(key=lambda t: (t[0], t[1]))
+        # "01" and "Channel 1 - News" in one folder would both be channel 1;
+        # keep the first.
+        out: Dict[int, Tuple[Path, Optional[str]]] = {}
+        for number, _key, path, name in found:
+            out.setdefault(number, (path, name))
+        return out
+
+    def scan(self) -> List[Channel]:
+        # The same number in several channels folders is one channel that
+        # plays them all, e.g. a show continued on a second USB drive.
+        merged: Dict[int, List[Tuple[Path, Optional[str]]]] = {}
+        for root in self.roots:
+            for number, entry in self._channel_dirs(root).items():
+                merged.setdefault(number, []).append(entry)
+        out = []
+        for number in sorted(merged):
+            entries = merged[number]
+            path = entries[0][0]
+            name = next((n for _p, n in entries if n), None)
+            out.append(Channel(number, path, self._state_path(number, path), name,
+                               more_paths=[p for p, _n in entries[1:]]))
+        return out
 
     @property
     def global_state_path(self) -> Path:

@@ -41,25 +41,30 @@ def main(argv=None) -> int:
     if applied:
         log.info("Settings from the menu (%s): %s", settings,
                  ", ".join("%s=%r" % kv for kv in sorted(applied.items())))
-    if not cfg.channels_path.is_dir() and cfg.channels_dir != default_channels_dir:
-        # e.g. the USB drive it was set to isn't plugged in.
-        log.warning("Channels folder %s isn't there; using %s",
-                    cfg.channels_dir, default_channels_dir)
+    if (not any(p.is_dir() for p in cfg.channels_paths)
+            and cfg.channels_dir != default_channels_dir):
+        # e.g. the USB drive it was set to isn't plugged in, and no other
+        # channels folder is there either.
+        log.warning("Channels folders %s aren't there; using %s",
+                    ", ".join(str(p) for p in cfg.channels_paths), default_channels_dir)
         cfg.channels_dir = default_channels_dir
+        cfg.extra_channels_dirs = []
     if args.channels:
         cfg.channels_dir = args.channels
+        cfg.extra_channels_dirs = []
     if args.windowed:
         cfg.fullscreen = False
     if shutil.which(cfg.mpv_path) is None:
         log.error("mpv not found (%s). Install it, or set mpv_path in the config.", cfg.mpv_path)
         return 2
 
-    channels = ChannelSet(cfg.channels_path, cfg.state_path)
+    channels = ChannelSet(cfg.channels_paths, cfg.state_path)
     try:
         channels.adopt_legacy_state()
     except OSError as e:
         log.warning("Could not move old state files: %s", e)
-    log.info("Channels folder: %s", channels.root.resolve())
+    for i, root in enumerate(channels.roots):
+        log.info("Channels folder%s: %s", "" if i == 0 else " (also)", root)
 
     workdir = tempfile.mkdtemp(prefix="clicker-")
     input_conf = os.path.join(workdir, "input.conf")

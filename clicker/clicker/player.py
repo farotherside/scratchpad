@@ -6,6 +6,7 @@ between events.
 """
 
 import logging
+import os
 import subprocess
 import time
 from queue import Empty, Queue
@@ -361,14 +362,64 @@ class Player:
 
     # Things the menu does. Each returns a short message for the menu.
 
-    def change_channels_dir(self, path: Path) -> None:
-        """Play from another channels folder, and remember it."""
-        log.info("Channels folder: %s", path)
+    @property
+    def channels_dirs(self) -> List[Path]:
+        return list(self.channels.roots)
+
+    def _use_channels_dirs(self, dirs: List[Path]) -> None:
+        """Switch to these channels folders (the first is the main one), and
+        remember them."""
+        log.info("Channels folders: %s", ", ".join(str(d) for d in dirs))
         self._save_position(force=True)
         self._save_global()
-        self.cfg.channels_dir = str(path)
-        self._save_setting("channels_dir", str(path))
-        self.channels = ChannelSet(Path(path), self.cfg.state_path)
+        self.cfg.channels_dir = str(dirs[0])
+        self.cfg.extra_channels_dirs = [str(d) for d in dirs[1:]]
+        self._save_setting("channels_dir", self.cfg.channels_dir)
+        self._save_setting("extra_channels_dirs", self.cfg.extra_channels_dirs)
+        self.channels = ChannelSet(dirs, self.cfg.state_path)
+
+    def add_channels_dir(self, path: Path) -> str:
+        """Play this folder's channels too, combined with the ones already
+        there. Keeps watching the current channel."""
+        dirs = self.channels_dirs
+        if any(_same_dir(path, d) for d in dirs):
+            return "Already playing from that folder"
+        self._use_channels_dirs(dirs + [Path(path)])
+        self._refresh_current()
+        return "Added. Now %d channels" % len(self.channels.scan())
+
+    def remove_channels_dir(self, path: Path) -> str:
+        """Stop playing from one of several channels folders."""
+        dirs = [d for d in self.channels_dirs if not _same_dir(path, d)]
+        if not dirs:
+            return "That's the only channels folder"
+        self._use_channels_dirs(dirs)
+        self._refresh_current()
+        return "Removed. Now %d channels" % len(self.channels.scan())
+
+    def _refresh_current(self) -> None:
+        """After the folders change: stay on the current channel and episode
+        if they're still there, otherwise move to what is."""
+        chans = self.channels.scan()
+        if not chans:
+            self.close_menu()
+            self.current = None
+            self._enter_standby(None)
+            return
+        cur = self.current
+        same = next((c for c in chans if cur is not None and c.number == cur.number), None)
+        if same is not None and not self.standby:
+            files = same.files()
+            if self.position.file in files:
+                self.current = same       # same episode, now from the new set
+                return
+        if self.menu is not None:
+            self.close_menu()
+        self._tune(same or chans[0])
+
+    def change_channels_dir(self, path: Path) -> None:
+        """Play from only this channels folder, and remember it."""
+        self._use_channels_dirs([Path(path)])
         self.current = None
         self.position = Position(None)
         self.entry_id = None
@@ -533,7 +584,7 @@ class Player:
         self.loaded = False
         self.resume_target = pos.seconds if pos.seconds > 0 else None
         self.restarted = False
-        path = str(self.current.path / pos.file)
+        path = str(self.current.full_path(pos.file))
         log.info("Channel %d: %s @ %.1fs", self.current.number, pos.file, pos.seconds)
         if static and self.static_path is not None:
             # Static first, then the channel queued behind it. Start times go
@@ -652,3 +703,10 @@ class Player:
         except Exception as e:
             log.warning("mpv command %r failed: %s", args, e)
             return None
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return Path(a).expanduser() == Path(b).expanduser()

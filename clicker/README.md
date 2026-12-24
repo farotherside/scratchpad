@@ -35,11 +35,13 @@ Press `c` to open the menu over a paused picture. ↑ ↓ choose, ← → change
 value, Enter picks, Esc goes back, and `c` again closes it. From the menu you
 can:
 
-- **Choose the channels folder.** It lists every folder it finds that holds
-  numbered channel folders, under `/run/media` (USB drives on the Pi),
-  `/media`, `/mnt` and `/srv`, or you can browse to one. Each folder keeps
-  its own places, so swapping between a USB drive and the SD card doesn't
-  lose either.
+- **Choose the channels folders.** It lists the folders in use (ticked) and
+  every other folder it finds that holds numbered channel folders, under
+  `/run/media` (USB drives on the Pi), `/media`, `/mnt` and `/srv`, or you can
+  browse to one. Pick another folder to **add its channels** to the ones
+  already playing, or to **play only from it**; pick a ticked folder to stop
+  playing from it. Each main folder keeps its own places, so swapping between
+  a USB drive and the SD card doesn't lose either.
 - **Look for new channels** after copying some in.
 - **Start this channel, or every channel, over** from its first episode.
 - **Turn volume levelling** on or off.
@@ -47,9 +49,10 @@ can:
 - **Restart the player.**
 
 Changes are saved in `settings.json` in the state folder (on the Pi,
-`/srv/clicker/state/settings.json`) and win over the config file. If the
-chosen folder is missing at startup, say a USB drive that's been unplugged,
-the player falls back to the config file's folder.
+`/srv/clicker/state/settings.json`) and win over the config file. If none of
+the chosen folders is there at startup, say a USB drive that's been unplugged,
+the player falls back to the config file's folder. A missing folder among
+others is just skipped until it's back.
 
 The menu is meant for whoever looks after the box. The IR remote can't open
 it unless one of its buttons is mapped to `menu` in `ir_codes`.
@@ -225,7 +228,15 @@ channels/                 # configurable path
     ...
 ```
 
-- Each numbered subdirectory is a channel. Files play in sorted order and loop.
+- Each numbered subdirectory is a channel: `3`, or `Channel 3 - Westerns`
+  (shown as "3  Westerns"). Files play in sorted order and loop.
+- A channel can hold shows in folders, `Show/Season 2/S02E05 - Title.mkv`.
+  Episodes play show by show, in season and episode order. A stray second
+  copy of an episode is skipped.
+- **Several channels folders** (`extra_channels_dirs`, or from the menu) play
+  together. The same number in two folders is one channel with both folders'
+  episodes, so a show can continue on a second USB drive. Places are kept
+  with the first (main) folder.
 - **Pause-and-resume model:** a channel freezes when you leave it and resumes
   from the saved position when you return.
 - State is written atomically (temp file + rename) every ~10 s and on every
