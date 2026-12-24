@@ -131,29 +131,11 @@ bash start.sh   # starts ngrok + server, sets Twilio webhook
 
 ---
 
-## [clicker](./clicker) - Simple Channel-Flipping TV
+## [clicker](https://github.com/farotherside/clicker) - Simple Channel-Flipping TV
 
 A dead-simple television for someone living with dementia: a Raspberry Pi,
 a familiar remote with about five buttons, and numbered "channels" that behave
-like an old TV. Each channel is a folder of videos, and remembers exactly where
-it was, so flipping away and back picks the show up where it left off.
-*(Working name.)*
+like an old TV, each resuming where it left off.
 
-**Key features:**
-- Stateful channels: per-channel file and position saved atomically, resumed on return
-- Files play in natural order and loop; deleted files are skipped gracefully
-- Old-TV style green channel number overlay; settles rapid button presses into one switch
-- GPIO IR receiver read directly: channel up/down on the Pi, while the TV keeps its own power and volume buttons
-- Follows the TV's power over HDMI-CEC, pausing while it's off so channels don't move on overnight
-- Every programme normalised to the same loudness (EBU R128 `loudnorm`)
-- Calm "Please stand by" screen for empty channels, recovers on its own when files appear
-- Drives mpv over its JSON IPC socket; Python standard library only
-- `setup-pi.sh` turns a fresh Raspberry Pi OS Lite install into the finished box;
-  `deploy.sh` pushes updates from a Mac over SSH
-
-```bash
-cd clicker
-tools/make-test-channels.sh          # generate labelled test channels
-python3 -m clicker --windowed        # arrow keys stand in for the remote
-tools/deploy.sh pi@clicker.local --reboot   # install on a Raspberry Pi
-```
+**Moved to its own repository: [farotherside/clicker](https://github.com/farotherside/clicker).**
+It was built here ([pull requests 8–12](https://github.com/farotherside/scratchpad/pulls?q=is%3Apr+clicker)); the code and its documentation now live there.
