@@ -59,8 +59,14 @@ class Config:
     # where there's no window to take keyboard focus.
     terminal_input: bool = False
 
-    # Channel presses are gathered for this long before actually switching,
-    # so mashing the button doesn't thrash through channels.
+    # An eighth of a second of static (and a "tsschk!") on each channel change,
+    # played the instant the button is pressed while the channel opens behind
+    # it. Needs ffmpeg to make the clip at startup.
+    channel_static: bool = True
+    static_sound: bool = True
+    ffmpeg_path: str = "ffmpeg"
+    # Without static: channel presses are gathered for this long before
+    # actually switching, so mashing the button doesn't thrash through channels.
     settle_seconds: float = 0.6
     save_interval_seconds: float = 10.0
     # Back up a little when returning to a channel, to pick the thread up again.

@@ -14,6 +14,7 @@ from .config import apply_settings, load_config, settings_path
 from .mpv import Mpv, MpvError
 from .player import KEY_MESSAGE, Player, build_input_conf, build_mpv_args
 from .remote import IrRemote
+from .static import make_static
 from .tv import TvMonitor
 
 
@@ -65,6 +66,12 @@ def main(argv=None) -> int:
     with open(input_conf, "w") as f:
         f.write(build_input_conf(cfg))
 
+    static_path = None
+    if cfg.channel_static:
+        candidate = os.path.join(workdir, "static.mkv")
+        if make_static(candidate, cfg.ffmpeg_path, cfg.static_sound):
+            static_path = candidate
+
     events: Queue = Queue()
     mpv = Mpv(cfg.mpv_path, [], os.path.join(workdir, "mpv.sock"), events,
               terminal_input=cfg.terminal_input)
@@ -85,7 +92,7 @@ def main(argv=None) -> int:
             log.warning("ir_codes are set, but IR receivers are only read on Linux")
 
     player = Player(cfg, channels, mpv, events, tv=tv, settings_path=settings,
-                    default_channels_dir=default_channels_dir)
+                    default_channels_dir=default_channels_dir, static_path=static_path)
     mpv.args = build_mpv_args(cfg, input_conf, player.volume)
 
     def request_quit(*_):

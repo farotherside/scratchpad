@@ -1,7 +1,10 @@
 """Channel discovery and per-channel playback state.
 
-A channel is a numbered subdirectory of the channels folder. Its video files
-play in natural sort order and loop. Where playback stands is stored as a
+A channel is a numbered subfolder of the channels folder, named either just
+its number ("3") or "Channel 3 - Westerns" (the name is shown on screen).
+Its video files can sit directly inside or in subfolders, such as
+"Show/Season 2/S02E05 - Title.mkv". They play in order and loop: by season
+and episode where the file name has an SxxEyy code, else in natural order. Where playback stands is stored as a
 small JSON file, written atomically so a pulled plug can't corrupt it.
 """
 
@@ -23,12 +26,79 @@ VIDEO_EXTENSIONS = {
 
 STATE_FILENAME = ".state.json"
 CHANNEL_INFO_FILENAME = "channel.json"
+# How deep to look for episodes inside a channel (show/season/file is 3).
+MAX_DEPTH = 4
+
+CHANNEL_DIR_RE = re.compile(r"^(?:channel\s*)?(\d+)(?:\s*[-–—:.]\s*(.*?))?\s*$", re.IGNORECASE)
+EPISODE_RE = re.compile(r"\bS(\d{1,3})\s*E(\d{1,4})", re.IGNORECASE)
+SEASON_DIR_RE = re.compile(r"^season\s*(\d{1,3})$", re.IGNORECASE)
 
 
 def natural_key(name: str):
     """Sort key so 'episode2' comes before 'episode10'."""
     return [int(part) if part.isdigit() else part.lower()
             for part in re.split(r"(\d+)", name)]
+
+
+def parse_channel_dir(name: str) -> Optional[Tuple[int, Optional[str]]]:
+    """'3' -> (3, None); 'Channel 8 - MASH' -> (8, 'MASH'); anything else -> None."""
+    if name.startswith("."):
+        return None
+    m = CHANNEL_DIR_RE.match(name)
+    if not m or int(m.group(1)) < 1:
+        return None
+    if not name[0].isdigit() and not name.lower().startswith("channel"):
+        return None
+    if name[0].isdigit() and m.group(2) is None and not name.strip().isdigit():
+        return None
+    label = (m.group(2) or "").strip() or None
+    return int(m.group(1)), label
+
+
+def _folder_season(parts: List[str]) -> Optional[int]:
+    if len(parts) > 1:
+        m = SEASON_DIR_RE.match(parts[-2].strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def play_key(rel_path: str):
+    """Sort key for a file within a channel, given its path inside the channel.
+
+    Files are grouped by their top folder (the show, if there's more than
+    one), then go by season and episode: the season from a "Season N" folder
+    if there is one, else from the file's SxxEyy code, and the episode from
+    the code. (On the stick this was written for, a Season 2 finale is named
+    S03E22; its folder was right.) Then natural order; files with no code
+    sort after those with one."""
+    parts = rel_path.split("/")
+    group = natural_key(parts[0]) if len(parts) > 1 else []
+    m = EPISODE_RE.search(parts[-1])
+    if m:
+        season = _folder_season(parts)
+        episode = (0, season if season is not None else int(m.group(1)), int(m.group(2)))
+    else:
+        episode = (1, 0, 0)
+    return (group, episode, natural_key(rel_path))
+
+
+def drop_duplicates(files: List[str]) -> List[str]:
+    """The same file name twice in one show is a stray copy: keep the one in
+    the season folder its SxxEyy code names (else the first)."""
+    def fits(rel: str) -> bool:
+        parts = rel.split("/")
+        m = EPISODE_RE.search(parts[-1])
+        return bool(m) and _folder_season(parts) == int(m.group(1))
+
+    chosen: Dict[Tuple[str, str], str] = {}
+    for rel in files:
+        parts = rel.split("/")
+        key = (parts[0].lower() if len(parts) > 1 else "", parts[-1].lower())
+        if key not in chosen or (fits(rel) and not fits(chosen[key])):
+            chosen[key] = rel
+    keep = set(chosen.values())
+    return [f for f in files if f in keep]
 
 
 def write_json_atomic(path: Path, data: dict) -> None:
@@ -70,13 +140,15 @@ class Position:
 
 
 class Channel:
-    def __init__(self, number: int, path: Path, state_path: Path):
+    def __init__(self, number: int, path: Path, state_path: Path,
+                 folder_name: Optional[str] = None):
         self.number = number
         self.path = path
         self.state_path = state_path
         info = read_json(path / CHANNEL_INFO_FILENAME) or {}
         name = info.get("name")
-        self.name = name if isinstance(name, str) and name.strip() else None
+        # channel.json's name wins over the one in the folder name.
+        self.name = name.strip() if isinstance(name, str) and name.strip() else folder_name
 
     def __repr__(self):
         return "Channel(%d, %r)" % (self.number, str(self.path))
@@ -87,19 +159,30 @@ class Channel:
         return "%d  %s" % (self.number, self.name) if self.name else str(self.number)
 
     def files(self) -> List[str]:
-        """Playable files in this channel, in play order. Rescanned every call."""
-        try:
-            entries = list(os.scandir(self.path))
-        except OSError as e:
-            log.warning("Cannot read channel %d at %s: %s", self.number, self.path, e)
-            return []
-        names = [
-            e.name for e in entries
-            if not e.name.startswith(".")
-            and os.path.splitext(e.name)[1].lower() in VIDEO_EXTENSIONS
-            and e.is_file()  # follows symlinks
-        ]
-        return sorted(names, key=natural_key)
+        """Playable files in this channel, in play order, as paths relative to
+        the channel folder ("Show/Season 1/S01E01.mkv"). Rescanned every call."""
+        found: List[str] = []
+
+        def walk(path: Path, prefix: str, depth: int) -> None:
+            try:
+                entries = list(os.scandir(path))
+            except OSError as e:
+                log.warning("Cannot read channel %d at %s: %s", self.number, path, e)
+                return
+            for e in entries:
+                if e.name.startswith("."):      # .DS_Store, ._ files, .Trashes...
+                    continue
+                try:
+                    if e.is_dir():               # follows symlinks
+                        if depth < MAX_DEPTH:
+                            walk(Path(e.path), prefix + e.name + "/", depth + 1)
+                    elif os.path.splitext(e.name)[1].lower() in VIDEO_EXTENSIONS and e.is_file():
+                        found.append(prefix + e.name)
+                except OSError:
+                    pass
+
+        walk(self.path, "", 1)
+        return sorted(drop_duplicates(found), key=play_key)
 
     def load_position(self, files: List[str]) -> Position:
         """Saved position, adjusted to the files that exist now."""
@@ -114,10 +197,9 @@ class Channel:
             return Position(saved, float(seconds))
         if isinstance(saved, str):
             # The saved file is gone: continue with whatever sorts after it.
-            key = natural_key(saved)
-            for name in files:
-                if natural_key(name) > key:
-                    return Position(name, 0.0)
+            after = self._after(saved, files)
+            if after is not None:
+                return Position(after, 0.0)
         return Position(files[0], 0.0)
 
     def save_position(self, pos: Position) -> None:
@@ -136,16 +218,24 @@ class Channel:
         if not files:
             return None
         if current is not None:
-            key = natural_key(current)
-            for name in files:
-                if natural_key(name) > key:
-                    return name
+            if current in files:
+                i = files.index(current) + 1
+                return files[i] if i < len(files) else files[0]
+            after = self._after(current, files)
+            if after is not None:
+                return after
         return files[0]
+
+    @staticmethod
+    def _after(name: str, files: List[str]) -> Optional[str]:
+        """The first file that plays after `name`, which may no longer exist."""
+        key = play_key(name)
+        return next((f for f in files if play_key(f) > key), None)
 
 
 def is_channel_dir(entry: os.DirEntry) -> bool:
     try:
-        return entry.name.isdigit() and int(entry.name) >= 1 and entry.is_dir()
+        return parse_channel_dir(entry.name) is not None and entry.is_dir()
     except OSError:
         return False
 
@@ -248,11 +338,11 @@ class ChannelSet:
         found = []
         for e in entries:
             if is_channel_dir(e):
-                number = int(e.name)
+                number, name = parse_channel_dir(e.name)
                 path = Path(e.path)
-                found.append(Channel(number, path, self._state_path(number, path)))
-        found.sort(key=lambda c: c.number)
-        # "01" and "1" would both be channel 1; keep the first.
+                found.append(Channel(number, path, self._state_path(number, path), name))
+        found.sort(key=lambda c: (c.number, natural_key(c.path.name)))
+        # "01" and "Channel 1 - News" would both be channel 1; keep the first.
         unique, seen = [], set()
         for c in found:
             if c.number not in seen:

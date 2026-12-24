@@ -25,6 +25,9 @@ STANDBY_RETRY_SECONDS = 30.0
 BLANK = "av://lavfi:color=c=black:s=640x360:r=1"
 TIME_POS_ID = 1
 MENU_OVERLAY_ID = 1
+# Resuming seeks to the keyframe before the saved spot (quick). If that lands
+# further back than this, the file has sparse keyframes: seek exactly instead.
+MAX_RESUME_SHORTFALL = 10.0
 
 
 def build_input_conf(cfg: Config) -> str:
@@ -58,6 +61,12 @@ def build_mpv_args(cfg: Config, input_conf_path: str, volume: int) -> List[str]:
         "--no-input-cursor",
         "--save-position-on-quit=no",
         "--hwdec=auto",
+        # Resume at the keyframe before the saved spot rather than decoding
+        # forward to the exact frame: up to 0.6 s quicker per channel change
+        # on a Pi, and we back up a few seconds on resume anyway.
+        "--hr-seek=no",
+        # Open the next playlist entry (the channel, behind the static) early.
+        "--prefetch-playlist=yes",
         "--volume=%d" % volume,
         "--volume-max=100",
         # With terminal input, mpv's output goes to the console, where nobody
@@ -76,7 +85,8 @@ class Player:
     def __init__(self, cfg: Config, channels: ChannelSet, mpv, events: Queue,
                  clock: Callable[[], float] = time.monotonic, tv=None,
                  settings_path: Optional[Path] = None,
-                 default_channels_dir: Optional[str] = None):
+                 default_channels_dir: Optional[str] = None,
+                 static_path: Optional[str] = None):
         self.cfg = cfg
         self.channels = channels
         self.mpv = mpv
@@ -87,11 +97,18 @@ class Player:
         self.settings_path = settings_path  # where menu changes are saved
         self.default_channels_dir = default_channels_dir or cfg.channels_dir
         self.menu = None                 # the settings menu, while it's open
+        # A short clip of static, played the moment the channel button is
+        # pressed while the new channel opens behind it. None: no static, and
+        # presses are gathered for settle_seconds before switching instead.
+        self.static_path = static_path
 
         self.current: Optional[Channel] = None
         self.position = Position(None)   # where the current channel is
-        self.entry_id: Optional[int] = None  # mpv playlist entry now playing
+        self.entry_id: Optional[int] = None  # mpv playlist entry of our channel's file
+        self.playing_id: Optional[int] = None  # mpv playlist entry actually playing
         self.loaded = False              # time-pos updates are trustworthy
+        self.resume_target: Optional[float] = None  # where _play asked to start
+        self.restarted = False           # our file is really playing (not just seeking)
         self.errors_in_a_row = 0
         self.standby = False
         self.power = True
@@ -160,11 +177,22 @@ class Player:
                 value = ev.get("data")
                 if isinstance(value, (int, float)):
                     self.position.seconds = float(value)
+                    if self.restarted:
+                        self._check_resume(float(value))
         elif name == "start-file":
+            self.playing_id = ev.get("playlist_entry_id")
             if self.position.file is not None and self.entry_id is None:
-                self.entry_id = ev.get("playlist_entry_id")
+                # mpv didn't tell us the entry when we loaded it.
+                self.entry_id = self.playing_id
+            if self.playing_id != self.entry_id:
+                self.loaded = False      # e.g. the static clip
+            self.restarted = False
+        elif name == "playback-restart":
+            # Until now mpv reports the position it was asked to start at;
+            # from here on, where it really is.
+            self.restarted = self.loaded
         elif name == "file-loaded":
-            if self.entry_id is not None:
+            if self.entry_id is not None and self.playing_id == self.entry_id:
                 self.loaded = True
                 self.errors_in_a_row = 0
         elif name == "end-file":
@@ -246,6 +274,14 @@ class Player:
             above = [i for i, n in enumerate(numbers) if n > here]
             idx = (above[0] if above else 0) if step > 0 else ((above[0] - 1) if above else -1)
         target = chans[idx]
+        if self.static_path is not None:
+            # Switch at once, behind a burst of static. Save first even when
+            # "switching" to the same channel (there's only one), since the
+            # static interrupts it too.
+            self.pending_channel = None
+            self._save_position(force=True)
+            self._tune(target, static=True)
+            return
         self.pending_channel = target.number
         self.pending_deadline = self.clock() + self.cfg.settle_seconds
         self._show(target.label)
@@ -473,7 +509,7 @@ class Player:
 
     # ----- tuning ----------------------------------------------------------------
 
-    def _tune(self, channel: Channel) -> None:
+    def _tune(self, channel: Channel, static: bool = False) -> None:
         """Switch to a channel and resume it where it left off."""
         if self.current is not None and self.current.number != channel.number:
             self._save_position(force=True)
@@ -487,18 +523,38 @@ class Player:
         if pos.seconds > 0:
             pos.seconds = max(0.0, pos.seconds - self.cfg.resume_rewind_seconds)
         self.errors_in_a_row = 0
-        self._play(pos)
+        self._play(pos, static=static)
         self._show(channel.label)
 
-    def _play(self, pos: Position) -> None:
+    def _play(self, pos: Position, static: bool = False) -> None:
         self.standby = False
         self.position = pos
         self.entry_id = None
         self.loaded = False
+        self.resume_target = pos.seconds if pos.seconds > 0 else None
+        self.restarted = False
         path = str(self.current.path / pos.file)
         log.info("Channel %d: %s @ %.1fs", self.current.number, pos.file, pos.seconds)
-        self._cmd("set_property", "start", "%.2f" % pos.seconds)
-        self._cmd("loadfile", path, "replace")
+        if static and self.static_path is not None:
+            # Static first, then the channel queued behind it. Start times go
+            # with each file, and the static skips volume levelling: it's
+            # made at the right level, and too short to measure.
+            self._cmd("loadfile", self.static_path, "replace", -1, "start=0,af=")
+            reply = self._cmd("loadfile", path, "append", -1, "start=%.2f" % pos.seconds)
+        else:
+            self._cmd("set_property", "start", "%.2f" % pos.seconds)
+            reply = self._cmd("loadfile", path, "replace")
+        if isinstance(reply, dict) and isinstance(reply.get("playlist_entry_id"), int):
+            self.entry_id = reply["playlist_entry_id"]
+
+    def _check_resume(self, now: float) -> None:
+        """After a resume, make sure the quick seek landed near enough."""
+        target, self.resume_target = self.resume_target, None
+        if target is not None and now < target - MAX_RESUME_SHORTFALL:
+            log.info("Keyframes too far apart (landed at %.1fs for %.1fs); seeking exactly",
+                     now, target)
+            self.position.seconds = target
+            self._cmd("seek", "%.2f" % target, "absolute+exact")
 
     def _advance(self) -> None:
         files = self.current.files()
@@ -590,8 +646,9 @@ class Player:
         self._cmd("set_property", "start", "0")
         self._cmd("loadfile", BLANK, "replace")
 
-    def _cmd(self, *args) -> None:
+    def _cmd(self, *args):
         try:
-            self.mpv.command(*args)
+            return self.mpv.command(*args)
         except Exception as e:
             log.warning("mpv command %r failed: %s", args, e)
+            return None

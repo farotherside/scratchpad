@@ -156,6 +156,9 @@ quiet. It looks a few seconds ahead, so even the first moment after a channel
 change is at the right level. On the Pi the player's own volume is fixed at
 100%; volume is the TV's job. Change the target with `audio_filter`.
 
+The static between channels skips volume levelling. It's made a little below
+the programmes' level instead, so it's noticeable without being a jolt.
+
 | On the Pi | |
 |---|---|
 | `/srv/clicker/channels/` | Channel folders (writable by your login user) |
@@ -257,7 +260,17 @@ channels/                 # configurable path
 - **mpv**, controlled from Python over its JSON IPC socket. Draws directly to
   the display (`--vo=gpu --gpu-context=drm --hwdec=auto`) — no desktop.
 - Loudness normalised with `loudnorm` (see [Sound](#sound)).
-- Key presses debounced so mashing Channel Up doesn't race through channels.
+- **Channel changes** play an eighth of a second of static with a "tsschk!" the
+  moment the button is pressed, while mpv opens the next channel behind it
+  (the static goes first in mpv's playlist, with `--prefetch-playlist`). On a
+  Pi 5 the static appears about 0.1 s after the press and the new channel
+  about 0.4 s after it. Before this change it took about 1.3 s: 0.6 s of
+  waiting for more presses, and up to 0.7 s seeking to the exact frame.
+  Resuming now seeks to the keyframe before the saved spot (`--hr-seek=no`),
+  which is fine since it backs up 3 s anyway. The clip is made with ffmpeg at
+  startup (`clicker/static.py`). `"channel_static": false` turns it off and
+  brings back the wait; `"static_sound": false` keeps the picture but drops
+  the sound.
 
 ### Content prep (optional, offline)
 

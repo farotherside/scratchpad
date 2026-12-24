@@ -13,19 +13,20 @@ import unittest
 from pathlib import Path
 from queue import Queue
 
-from clicker.channels import ChannelSet
+from clicker.channels import ChannelSet, Position
 from clicker.config import Config
 from clicker.mpv import Mpv
 from clicker.player import Player, build_input_conf, build_mpv_args
 
 
-def make_clip(path: Path, seconds: int):
+def make_clip(path: Path, seconds: int, keyframe_every: int = 10):
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([
         "ffmpeg", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=%d" % seconds,
         "-f", "lavfi", "-i", "sine=duration=%d" % seconds,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path),
+        # A keyframe a second, like real programmes (resume seeks to one).
+        "-c:v", "libx264", "-g", str(keyframe_every), "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path),
     ], check=True)
 
 
@@ -84,8 +85,10 @@ class IntegrationTest(unittest.TestCase):
         self.assertGreater(left_at, 2.0)
 
         self.key("DOWN")
-        self.assertTrue(wait_for(lambda: p.current.number == 1 and p.loaded))
-        self.assertGreaterEqual(self.time_pos(), left_at - 0.5, "channel 1 did not resume")
+        self.assertTrue(wait_for(lambda: p.current.number == 1 and p.restarted))
+        # It resumes from the keyframe before, at most a second back here.
+        time.sleep(0.3)
+        self.assertGreaterEqual(self.time_pos(), left_at - 1.1, "channel 1 did not resume")
 
         # a1 is 4 s long: it should roll on into a2 by itself.
         self.assertTrue(wait_for(lambda: p.position.file == "a2.mp4" and p.loaded, 6))
@@ -98,6 +101,21 @@ class IntegrationTest(unittest.TestCase):
         self.thread.join(5)
         self.assertFalse(self.thread.is_alive())
         self.assertTrue(p.quit_requested)
+
+
+    def test_resume_in_a_file_with_one_keyframe(self):
+        # A quick seek would land at 0:00; the player must notice and seek exactly.
+        p = self.player
+        make_clip(self.root / "4" / "d1.mp4", 40, keyframe_every=10000)
+        ch4 = next(c for c in ChannelSet(self.root).scan() if c.number == 4)
+        ch4.save_position(Position("d1.mp4", 25.0))
+        self.assertTrue(wait_for(lambda: p.loaded))
+        self.key("DOWN")                         # 1 -> 4 (wraps)
+        self.assertTrue(wait_for(lambda: p.current.number == 4 and p.loaded))
+        # mpv first echoes the requested 25 s; give it time to really play.
+        time.sleep(1.5)
+        self.assertGreaterEqual(self.time_pos(), 25.0, "resumed too early")
+        self.assertLess(self.time_pos(), 28.0)
 
 
 if __name__ == "__main__":
