@@ -1,9 +1,14 @@
 """Settings, loaded from an optional JSON file over built-in defaults."""
 
 import json
+import logging
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from .channels import read_json, write_json_atomic
+
+log = logging.getLogger(__name__)
 
 # mpv key names -> actions, for a keyboard (testing) or a USB IR receiver
 # that pretends to be one.
@@ -13,6 +18,11 @@ DEFAULT_KEYS: Dict[str, List[str]] = {
     "volume_up": ["RIGHT", "+", "="],
     "volume_down": ["LEFT", "-"],
     "power": ["p", "POWER"],
+    # The settings menu. Inside it, up/down choose, left/right change a
+    # value, Enter picks and Esc goes back.
+    "menu": ["c", "C", "MENU"],
+    "select": ["ENTER", "KP_ENTER"],
+    "back": ["ESC", "BS"],
     "quit": ["Ctrl+q"],  # for development; leave it off the real remote
 }
 
@@ -32,6 +42,10 @@ DEFAULT_AUDIO_FILTER = "loudnorm=I=-20:TP=-2:LRA=7,aresample=48000"
 @dataclass
 class Config:
     channels_dir: str = "channels"
+    # Where the settings menu looks for other channels folders. On the Pi,
+    # USB drives are mounted under /run/media/system.
+    media_search_dirs: List[str] = field(
+        default_factory=lambda: ["/run/media", "/media", "/mnt", "/srv"])
     # Where per-channel state goes. Unset: a .state.json inside each channel
     # folder. Set it to keep state out of the media folders entirely.
     state_dir: Optional[str] = None
@@ -45,8 +59,14 @@ class Config:
     # where there's no window to take keyboard focus.
     terminal_input: bool = False
 
-    # Channel presses are gathered for this long before actually switching,
-    # so mashing the button doesn't thrash through channels.
+    # An eighth of a second of static (and a "tsschk!") on each channel change,
+    # played the instant the button is pressed while the channel opens behind
+    # it. Needs ffmpeg to make the clip at startup.
+    channel_static: bool = True
+    static_sound: bool = True
+    ffmpeg_path: str = "ffmpeg"
+    # Without static: channel presses are gathered for this long before
+    # actually switching, so mashing the button doesn't thrash through channels.
     settle_seconds: float = 0.6
     save_interval_seconds: float = 10.0
     # Back up a little when returning to a channel, to pick the thread up again.
@@ -104,6 +124,40 @@ class Config:
             for code in codes:
                 out[parse_code(code)] = action
         return out
+
+
+# Settings changed from the TV's menu. They're saved separately from the
+# config file (which the player can't write on the Pi) and win over it.
+SETTINGS_TYPES = {"channels_dir": str, "normalize_audio": bool}
+
+
+def settings_path(cfg: Config) -> Path:
+    if cfg.state_path is not None:
+        return cfg.state_path / "settings.json"
+    return Path("~/.config/clicker/settings.json").expanduser()
+
+
+def apply_settings(cfg: Config, path: Path) -> Dict[str, object]:
+    """Apply saved menu settings to cfg; returns those applied."""
+    data = read_json(path) or {}
+    applied = {}
+    for key, typ in SETTINGS_TYPES.items():
+        if key not in data:
+            continue
+        if isinstance(data[key], typ):
+            setattr(cfg, key, data[key])
+            applied[key] = data[key]
+        else:
+            log.warning("Ignoring bad %s in %s", key, path)
+    return applied
+
+
+def save_setting(path: Path, key: str, value) -> None:
+    if key not in SETTINGS_TYPES:
+        raise KeyError(key)
+    data = read_json(path) or {}
+    data[key] = value
+    write_json_atomic(path, data)
 
 
 def parse_code(code) -> int:

@@ -10,10 +10,11 @@ import tempfile
 from queue import Queue
 
 from .channels import ChannelSet
-from .config import load_config
+from .config import apply_settings, load_config, settings_path
 from .mpv import Mpv, MpvError
 from .player import KEY_MESSAGE, Player, build_input_conf, build_mpv_args
 from .remote import IrRemote
+from .static import make_static
 from .tv import TvMonitor
 
 
@@ -34,6 +35,17 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as e:
         log.error("Bad config: %s", e)
         return 2
+    default_channels_dir = cfg.channels_dir
+    settings = settings_path(cfg)
+    applied = apply_settings(cfg, settings)
+    if applied:
+        log.info("Settings from the menu (%s): %s", settings,
+                 ", ".join("%s=%r" % kv for kv in sorted(applied.items())))
+    if not cfg.channels_path.is_dir() and cfg.channels_dir != default_channels_dir:
+        # e.g. the USB drive it was set to isn't plugged in.
+        log.warning("Channels folder %s isn't there; using %s",
+                    cfg.channels_dir, default_channels_dir)
+        cfg.channels_dir = default_channels_dir
     if args.channels:
         cfg.channels_dir = args.channels
     if args.windowed:
@@ -43,12 +55,22 @@ def main(argv=None) -> int:
         return 2
 
     channels = ChannelSet(cfg.channels_path, cfg.state_path)
+    try:
+        channels.adopt_legacy_state()
+    except OSError as e:
+        log.warning("Could not move old state files: %s", e)
     log.info("Channels folder: %s", channels.root.resolve())
 
     workdir = tempfile.mkdtemp(prefix="clicker-")
     input_conf = os.path.join(workdir, "input.conf")
     with open(input_conf, "w") as f:
         f.write(build_input_conf(cfg))
+
+    static_path = None
+    if cfg.channel_static:
+        candidate = os.path.join(workdir, "static.mkv")
+        if make_static(candidate, cfg.ffmpeg_path, cfg.static_sound):
+            static_path = candidate
 
     events: Queue = Queue()
     mpv = Mpv(cfg.mpv_path, [], os.path.join(workdir, "mpv.sock"), events,
@@ -69,7 +91,8 @@ def main(argv=None) -> int:
         else:
             log.warning("ir_codes are set, but IR receivers are only read on Linux")
 
-    player = Player(cfg, channels, mpv, events, tv=tv)
+    player = Player(cfg, channels, mpv, events, tv=tv, settings_path=settings,
+                    default_channels_dir=default_channels_dir, static_path=static_path)
     mpv.args = build_mpv_args(cfg, input_conf, player.volume)
 
     def request_quit(*_):
