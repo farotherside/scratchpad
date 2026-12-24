@@ -207,6 +207,124 @@ class SettingsFileTests(unittest.TestCase):
             self.assertEqual(cfg.volume_max, 90)
 
 
+    def test_extra_folders_must_be_a_list_of_folders(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.json"
+            path.write_text('{"extra_channels_dirs": ["/a", "/b"]}')
+            cfg = Config(channels_dir="/main")
+            apply_settings(cfg, path)
+            self.assertEqual(cfg.channels_paths, [Path("/main"), Path("/a"), Path("/b")])
+            path.write_text('{"extra_channels_dirs": "/a"}')
+            cfg = Config()
+            self.assertEqual(apply_settings(cfg, path), {})
+            path.write_text('{"extra_channels_dirs": ["/a", 3]}')
+            self.assertEqual(apply_settings(cfg, path), {})
+
+    def test_channels_paths_skip_repeats(self):
+        cfg = Config(channels_dir="/main", extra_channels_dirs=["/a", "/main", "/a"])
+        self.assertEqual(cfg.channels_paths, [Path("/main"), Path("/a")])
+
+    def test_config_file_rejects_a_bad_extra_folders_value(self):
+        import tempfile
+        from clicker.config import load_config
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text('{"extra_channels_dirs": "/a"}')
+            with self.assertRaises(ValueError):
+                load_config(str(path))
+
+
+class SeveralFoldersMenuTests(MenuTests):
+    """Adding and removing channels folders from the menu."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp2 = tempfile.TemporaryDirectory()
+        self.drive = Path(self.tmp2.name)
+        self.more = self.drive / "more"
+        for ch, name in (("1", "a9.mp4"), ("7", "g1.mp4")):
+            (self.more / ch).mkdir(parents=True)
+            (self.more / ch / name).write_bytes(b"")
+        super().setUp()
+        self.p.cfg.media_search_dirs = [str(self.drive)]
+
+    def tearDown(self):
+        super().tearDown()
+        self.tmp2.cleanup()
+
+    # The inherited tests are run by MenuTests already.
+    locals().update({name: None for name in dir(MenuTests) if name.startswith("test_")})
+
+    def add_more(self):
+        self.press("menu")
+        self.go_to("Channels folder")
+        self.go_to(str(self.more))
+        self.go_to("Add its channels")
+
+    def test_add_a_folder_keeps_playing_and_adds_its_channels(self):
+        loads = len(self.mpv.loads())
+        self.add_more()
+        self.assertEqual(self.p.menu.screen.title, "Channels folders")
+        self.assertIn("Now 4 channels", self.p.menu.status)
+        self.assertEqual(sum(l.startswith("✓ ") for l in self.labels()), 2)
+        self.assertEqual(len(self.mpv.loads()), loads)        # no interruption
+        saved = json.loads(self.p.settings_path.read_text())
+        self.assertEqual(saved["channels_dir"], str(self.root))
+        self.assertEqual(saved["extra_channels_dirs"], [str(self.more)])
+        self.press("menu")
+        # Channel 1 now has both folders' episodes, and channel 7 is new.
+        self.assertEqual(self.p.current.files(), ["a1.mp4", "a2.mp4", "a9.mp4"])
+        self.assertEqual([c.number for c in self.p.channels.scan()], [1, 2, 5, 7])
+        self.press("channel_down")
+        self.settle()
+        self.assertEqual(self.p.current.number, 7)
+        played = [c for c in self.mpv.commands if c[0] == "loadfile"][-1][1]
+        self.assertEqual(played, str(self.more / "7" / "g1.mp4"))
+
+    def test_main_item_counts_the_folders(self):
+        self.add_more()
+        self.press("back")
+        self.assertTrue(any(l.startswith("Channels folders:") and "+ 1 more" in l
+                            for l in self.labels()))
+
+    def test_remove_a_folder(self):
+        self.add_more()
+        self.go_to("✓ " + str(self.more))
+        self.go_to("Stop playing from this folder")
+        self.assertEqual(self.p.menu.screen.title, "Channels folders")
+        self.assertIn("Now 3 channels", self.p.menu.status)
+        self.assertEqual([c.number for c in self.p.channels.scan()], [1, 2, 5])
+        saved = json.loads(self.p.settings_path.read_text())
+        self.assertEqual(saved["extra_channels_dirs"], [])
+
+    def test_removing_the_folder_with_this_episode_moves_on(self):
+        self.add_more()
+        self.press("menu")
+        self.p.position.file = "a9.mp4"      # as if a9 (from "more") were playing
+        loads = len(self.mpv.loads())
+        self.p.remove_channels_dir(self.more)
+        self.assertGreater(len(self.mpv.loads()), loads)
+        self.assertEqual(self.p.current.number, 1)
+
+    def test_the_only_folder_cant_be_removed(self):
+        self.press("menu")
+        self.go_to("Channels folder")
+        self.go_to("✓ ")
+        self.assertIn("This is the only channels folder.", self.labels())
+        self.assertEqual(self.p.remove_channels_dir(self.root), "That's the only channels folder")
+
+    def test_play_only_from_another_folder(self):
+        self.add_more()
+        self.go_to(str(self.more))
+        self.go_to("Play only from this folder")
+        self.assertIsNone(self.p.menu)
+        self.assertEqual(self.p.channels_dirs, [self.more])
+        saved = json.loads(self.p.settings_path.read_text())
+        self.assertEqual(saved["channels_dir"], str(self.more))
+        self.assertEqual(saved["extra_channels_dirs"], [])
+
+
 class AssTests(unittest.TestCase):
     def test_escape(self):
         self.assertEqual(ass_escape("a{b}c\nd"), "a\\{b\\}c\\Nd")

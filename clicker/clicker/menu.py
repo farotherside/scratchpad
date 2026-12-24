@@ -190,8 +190,7 @@ def build_settings_menu(player) -> Menu:
     def main_items() -> List[Item]:
         cur = player.current
         items = [
-            Item("Channels folder:  " + shorten(str(player.channels.root), 34),
-                 select=lambda: menu.push(folders_screen())),
+            Item(folders_label(), select=lambda: menu.push(folders_screen())),
             Item("Look for new channels", select=rescan),
         ]
         if cur is not None:
@@ -227,26 +226,79 @@ def build_settings_menu(player) -> Menu:
         return Screen(title, lambda: [Item("No, go back", select=menu.back),
                                       Item(yes, select=action)])
 
+    def folders_label() -> str:
+        dirs = player.channels_dirs
+        if len(dirs) == 1:
+            return "Channels folder:  " + shorten(str(dirs[0]), 34)
+        return "Channels folders:  %s + %d more" % (shorten(str(dirs[0]), 26), len(dirs) - 1)
+
+    def in_use(path: Path) -> bool:
+        return any(_same(path, d) or path == d for d in player.channels_dirs)
+
     def folders_screen() -> Screen:
+        # The folders in use (ticked) first, then others found on the drives.
         def items() -> List[Item]:
-            here = player.channels.root
+            dirs = player.channels_dirs
             roots = [Path(d) for d in player.cfg.media_search_dirs]
-            roots += [Path(player.default_channels_dir), here]
+            roots += [Path(player.default_channels_dir)] + dirs
             found = dict(find_channel_folders(roots))
             out = []
+            for d in dirs:
+                n = next((v for k, v in found.items() if _same(k, d)), count_channels(d))
+                state = plural(n, "channel") if d.is_dir() else "not there now"
+                out.append(Item("✓ %s  (%s)" % (d, state),
+                                select=lambda p=d: menu.push(used_folder_screen(p))))
             for path, n in sorted(found.items(), key=lambda kv: str(kv[0])):
-                mark = "✓ " if _same(path, here) else ""
-                out.append(Item("%s%s  (%s)" % (mark, path, plural(n, "channel")),
-                                select=lambda p=path: choose(p)))
-            out.append(Item("Browse…", select=lambda: menu.push(browse_screen(_start_dir(here)))))
+                if not in_use(path):
+                    out.append(Item("%s  (%s)" % (path, plural(n, "channel")),
+                                    select=lambda p=path: offer(p)))
+            out.append(Item("Browse for another folder…",
+                            select=lambda: menu.push(browse_screen(_start_dir(dirs[0])))))
             return out
-        return Screen("Channels folder", items)
+        return Screen("Channels folders", items)
+
+    def used_folder_screen(path: Path) -> Screen:
+        def items() -> List[Item]:
+            if len(player.channels_dirs) < 2:
+                return [Item("This is the only channels folder."),
+                        Item("To play from more, pick another folder"),
+                        Item("and choose \"Add its channels\"."),
+                        Item("Back", select=menu.back)]
+            return [Item("No, go back", select=menu.back),
+                    Item("Stop playing from this folder",
+                         select=lambda: done(player.remove_channels_dir(path))),
+                    Item("Play only from this folder",
+                         select=lambda: player.change_channels_dir(path))]
+        return Screen(str(path), items)
+
+    def offer(path: Path) -> None:
+        if count_channels(path) == 0:
+            menu.status = "No numbered channel folders (1, 2, 3 …) in there"
+            return
+        if in_use(path):
+            menu.status = "Already playing from that folder"
+            return
+        n = count_channels(path)
+
+        def items() -> List[Item]:
+            return [Item("Add its channels to the ones I have", select=lambda: added(path)),
+                    Item("Play only from this folder",
+                         select=lambda: player.change_channels_dir(path)),
+                    Item("Back", select=menu.back)]
+        menu.push(Screen("%s  (%s)" % (shorten(str(path), 40), plural(n, "channel")), items))
+
+    def added(path: Path) -> None:
+        message = player.add_channels_dir(path)
+        # Back to the list of folders, now with this one ticked.
+        while len(menu.stack) > 1 and menu.screen.title != "Channels folders":
+            menu.back()
+        menu.status = message
 
     def browse_screen(path: Path) -> Screen:
         def items() -> List[Item]:
             n = count_channels(path)
             out = [Item("Use this folder  (%s)" % plural(n, "channel"),
-                        select=lambda: choose(path))]
+                        select=lambda: offer(path))]
             if path.parent != path:
                 out.append(Item("⬑ Up to " + str(path.parent),
                                 select=lambda: menu.replace(browse_screen(path.parent))))
@@ -260,28 +312,19 @@ def build_settings_menu(player) -> Menu:
             return out
         return Screen(str(path), items)
 
-    def choose(path: Path) -> None:
-        if count_channels(path) == 0:
-            menu.status = "No numbered channel folders (1, 2, 3 …) in there"
-            return
-        player.change_channels_dir(path)   # closes the menu
-
     def about_screen() -> Screen:
         def items() -> List[Item]:
-            root = player.channels.root
-            try:
-                free = shutil.disk_usage(str(root)).free / 1e9
-                space = "%.1f GB free" % free
-            except OSError:
-                space = "unknown"
-            return [Item(line) for line in (
-                "Network address:  " + ", ".join(local_addresses()),
-                "Name:  " + socket.gethostname(),
-                "Channels folder:  " + shorten(str(root), 40),
-                "Channels:  %d" % len(player.channels.scan()),
-                "Space:  " + space,
-                "clicker version %s" % __version__,
-            )] + [Item("Back", select=menu.back)]
+            lines = ["Network address:  " + ", ".join(local_addresses()),
+                     "Name:  " + socket.gethostname()]
+            for root in player.channels_dirs:
+                try:
+                    space = "%.1f GB free" % (shutil.disk_usage(str(root)).free / 1e9)
+                except OSError:
+                    space = "not there now"
+                lines.append("Channels folder:  %s  (%s)" % (shorten(str(root), 34), space))
+            lines += ["Channels:  %d" % len(player.channels.scan()),
+                      "clicker version %s" % __version__]
+            return [Item(line) for line in lines] + [Item("Back", select=menu.back)]
         return Screen("About this box", items)
 
     menu = Menu(Screen("Settings", main_items))

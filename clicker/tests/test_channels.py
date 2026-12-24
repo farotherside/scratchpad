@@ -225,3 +225,60 @@ class ShowLayoutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeveralFoldersTests(unittest.TestCase):
+    """More than one channels folder: the same number in several is one
+    channel, e.g. a show that continues on a second USB drive."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.a, self.b = self.root / "stick-a", self.root / "stick-b"
+        touch(self.a / "Channel 8 - MASH" / "MASH" / "Season 1" / "S01E01 - Pilot.mkv")
+        touch(self.a / "Channel 8 - MASH" / "MASH" / "Season 2" / "S02E01 - Again.mkv")
+        touch(self.b / "8" / "MASH" / "Season 3" / "S03E01 - More.mkv")
+        touch(self.a / "2" / "news.mp4")
+        touch(self.b / "Channel 4 - Films" / "film.mp4")
+        self.state = self.root / "state"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_same_number_plays_both_folders_in_order(self):
+        chans = ChannelSet([self.a, self.b], self.state).scan()
+        self.assertEqual([c.number for c in chans], [2, 4, 8])
+        mash = chans[2]
+        self.assertEqual(mash.name, "MASH")
+        files = mash.files()
+        self.assertEqual(files, ["MASH/Season 1/S01E01 - Pilot.mkv",
+                                 "MASH/Season 2/S02E01 - Again.mkv",
+                                 "MASH/Season 3/S03E01 - More.mkv"])
+        self.assertEqual(mash.full_path(files[0]), self.a / "Channel 8 - MASH" / files[0])
+        self.assertEqual(mash.full_path(files[2]), self.b / "8" / files[2])
+        self.assertEqual(mash.next_file(files[1], files), files[2])
+
+    def test_name_comes_from_whichever_folder_has_one(self):
+        chans = ChannelSet([self.b, self.a]).scan()
+        self.assertEqual(next(c for c in chans if c.number == 8).name, "MASH")
+        self.assertEqual(next(c for c in chans if c.number == 4).name, "Films")
+
+    def test_the_same_file_in_both_is_played_once(self):
+        touch(self.b / "2" / "news.mp4")
+        c = next(c for c in ChannelSet([self.a, self.b]).scan() if c.number == 2)
+        self.assertEqual(c.files(), ["news.mp4"])
+        self.assertEqual(c.full_path("news.mp4"), self.a / "2" / "news.mp4")
+
+    def test_a_missing_folder_is_skipped_and_reported_once(self):
+        cs = ChannelSet([self.a, self.root / "unplugged"], self.state)
+        with self.assertLogs("clicker.channels", "WARNING") as logs:
+            self.assertEqual([c.number for c in cs.scan()], [2, 8])
+            cs.scan()
+        self.assertEqual(len(logs.output), 1)
+
+    def test_adding_a_folder_keeps_every_place(self):
+        mash = next(c for c in ChannelSet([self.a], self.state).scan() if c.number == 8)
+        mash.save_position(Position("MASH/Season 2/S02E01 - Again.mkv", 300))
+        mash = next(c for c in ChannelSet([self.a, self.b], self.state).scan() if c.number == 8)
+        self.assertEqual(mash.load_position(mash.files()),
+                         Position("MASH/Season 2/S02E01 - Again.mkv", 300))
