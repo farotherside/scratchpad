@@ -140,8 +140,9 @@ Because the TV is switched off with its own power button, the Pi has to notice
 by itself, or it would play all night to a dark screen and every channel would
 move on by hours. With `"tv_power": "auto"` (the Pi default):
 
-- The Pi asks the TV over **HDMI-CEC** whether it's on, every 20 s and a few
-  times in quick succession after seeing the TV's power code. TV off: pause and
+- The Pi asks the TV over **HDMI-CEC** whether it's on, every 3 s and a few
+  times in quick succession after seeing the TV's power code, so it notices
+  within a few seconds. TV off: pause and
   save. TV on: resume, and ask the TV to switch to the Pi's input.
 - If the TV never answers over CEC (turned off in its menus, often called
   Anynet+, Bravia Sync or SimpLink), the TV's power code **toggles** pause

@@ -101,7 +101,9 @@ class Config:
     #   auto - CEC once the TV has answered, the IR toggle until then
     tv_power: str = "off"
     cec_device: str = "/dev/cec0"
-    cec_poll_seconds: float = 20.0
+    # Each check is one short CEC message, so check often: the TV going off or
+    # on is noticed within a few seconds.
+    cec_poll_seconds: float = 3.0
     # When the TV comes on, ask it to switch to our HDMI input.
     cec_switch_input: bool = True
 
