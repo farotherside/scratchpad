@@ -35,6 +35,7 @@ come from a USB stick, and a programmable remote drives it.
 - [How it works](#how-it-works)
 - [Known issues](#known-issues)
 - [Roadmap](#roadmap)
+- [License](#license)
 
 ## Goals
 
@@ -560,12 +561,16 @@ are skipped if mpv isn't installed. They pass on macOS and on the Pi.
      is never empty, and that channel starts over at the new one.
    - `yt-dlp` updates itself weekly, and a notification (email or ntfy) goes
      out after repeated failures.
-   - Candidate sources: CTV Atlantic, Global New Brunswick and CBC New
-     Brunswick. Each must be checked to work with `yt-dlp` first.
-   - Over-the-air (antenna + HDHomeRun) was set aside, because reception at
-     the install location is uncertain.
+   - Sources: local broadcasters that post their newscasts online. Each must
+     be checked to work with `yt-dlp` first.
+   - Over-the-air (an antenna and an HDHomeRun tuner) is an alternative where
+     reception is good.
 5. **Content prep (idea).** An offline ffmpeg script that makes prepared
    copies the box decodes easily: one codec and resolution, two-pass
    `loudnorm`, and durations recorded. Originals would never be modified.
 6. **Read-only system.** `--overlay` exists, but needs the channels and state
    on their own drive or partition first.
+
+## License
+
+[MIT](LICENSE).
