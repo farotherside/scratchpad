@@ -23,7 +23,36 @@ python3 -m clicker --windowed          # or drop --windowed for fullscreen
 | → / `+` | Volume up |
 | ← / `-` | Volume down |
 | `p` | Power (any key turns it back on) |
-| Ctrl+Q | Quit (development only) |
+| Enter | Show the channel number |
+| `c` | Settings menu (see below) |
+| Ctrl+Q | Quit (development only; off on the Pi) |
+
+The same keys work on the Pi with a USB keyboard plugged in.
+
+### Settings menu
+
+Press `c` to open the menu over a paused picture. ↑ ↓ choose, ← → change a
+value, Enter picks, Esc goes back, and `c` again closes it. From the menu you
+can:
+
+- **Choose the channels folder.** It lists every folder it finds that holds
+  numbered channel folders, under `/run/media` (USB drives on the Pi),
+  `/media`, `/mnt` and `/srv`, or you can browse to one. Each folder keeps
+  its own places, so swapping between a USB drive and the SD card doesn't
+  lose either.
+- **Look for new channels** after copying some in.
+- **Start this channel, or every channel, over** from its first episode.
+- **Turn volume levelling** on or off.
+- **See this box's network address**, name, free space and version.
+- **Restart the player.**
+
+Changes are saved in `settings.json` in the state folder (on the Pi,
+`/srv/clicker/state/settings.json`) and win over the config file. If the
+chosen folder is missing at startup, say a USB drive that's been unplugged,
+the player falls back to the config file's folder.
+
+The menu is meant for whoever looks after the box. The IR remote can't open
+it unless one of its buttons is mapped to `menu` in `ir_codes`.
 
 Settings live in a JSON file passed with `--config`; see
 [config.example.json](config.example.json) and `clicker/config.py` for every

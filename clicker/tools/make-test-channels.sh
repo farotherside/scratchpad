@@ -22,9 +22,8 @@ for c in $(seq 1 "$nchan"); do
     label="Channel $c - episode $e"
     ffmpeg -hide_banner -loglevel error \
       -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=$secs" \
-      -f lavfi -i "sine=frequency=$(( 220 + c * 110 )):duration=$secs" \
+      -f lavfi -i "anullsrc=r=44100:cl=mono:d=$secs" \
       -vf "hue=h=$hue,drawtext=text='$label':fontsize=56:fontcolor=white:box=1:boxcolor=black@0.6:x=(w-tw)/2:y=h*0.15,drawtext=text='%{pts\\:hms}':fontsize=96:fontcolor=white:box=1:boxcolor=black@0.6:x=(w-tw)/2:y=h*0.6" \
-      -af "volume=0.15" \
       -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest "$out"
     echo "made $out"
   done

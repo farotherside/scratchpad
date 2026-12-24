@@ -12,7 +12,7 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -143,18 +143,101 @@ class Channel:
         return files[0]
 
 
+def is_channel_dir(entry: os.DirEntry) -> bool:
+    try:
+        return entry.name.isdigit() and int(entry.name) >= 1 and entry.is_dir()
+    except OSError:
+        return False
+
+
+def count_channels(path: Path) -> int:
+    """How many numbered channel folders `path` holds (0 if unreadable)."""
+    try:
+        return sum(1 for e in os.scandir(path) if is_channel_dir(e))
+    except OSError:
+        return 0
+
+
+def list_subdirs(path: Path) -> List[Path]:
+    """Visible subfolders, in natural order. Raises OSError if unreadable."""
+    out = []
+    for e in os.scandir(path):
+        try:
+            if not e.name.startswith(".") and e.is_dir():
+                out.append(Path(e.path))
+        except OSError:
+            pass
+    return sorted(out, key=lambda q: natural_key(q.name))
+
+
+def find_channel_folders(roots: List[Path], depth: int = 3,
+                         budget: int = 2000) -> List[Tuple[Path, int]]:
+    """Folders under `roots` that hold numbered channel folders, with how
+    many. Doesn't look inside a folder once it qualifies, and gives up after
+    `budget` folders so a huge drive can't stall the menu."""
+    found: Dict[Path, int] = {}
+    left = [budget]
+
+    def walk(path: Path, d: int) -> None:
+        if left[0] <= 0 or path in found:
+            return
+        left[0] -= 1
+        n = count_channels(path)
+        if n:
+            found[path] = n
+            return
+        if d > 0:
+            try:
+                subdirs = list_subdirs(path)
+            except OSError:
+                return
+            for sub in subdirs:
+                walk(sub, d - 1)
+
+    for root in roots:
+        walk(Path(root).expanduser(), depth)
+    return sorted(found.items(), key=lambda kv: str(kv[0]))
+
+
+def folder_key(root: Path) -> str:
+    """A file-name-safe name for a channels folder, e.g. 'srv-clicker-channels'."""
+    try:
+        full = str(Path(root).expanduser().resolve())
+    except OSError:
+        full = str(root)
+    return re.sub(r"[^A-Za-z0-9]+", "-", full).strip("-") or "root"
+
+
 class ChannelSet:
     """All channels under a root folder. Rescanned on demand so channels can
-    be added or removed while running."""
+    be added or removed while running.
+
+    With a state_dir, each channels folder keeps its state in a subfolder of
+    its own, so switching between folders (say, a USB stick and the SD card)
+    doesn't mix up where each channel 3 was."""
 
     def __init__(self, root: Path, state_dir: Optional[Path] = None):
         self.root = root
         self.state_dir = state_dir
+        self.folder_state_dir = state_dir / folder_key(root) if state_dir is not None else None
 
     def _state_path(self, number: int, path: Path) -> Path:
-        if self.state_dir is not None:
-            return self.state_dir / ("channel-%d.json" % number)
+        if self.folder_state_dir is not None:
+            return self.folder_state_dir / ("channel-%d.json" % number)
         return path / STATE_FILENAME
+
+    def adopt_legacy_state(self) -> None:
+        """Older versions kept channel-N.json directly in state_dir. Move them
+        into this folder's own state subfolder, once."""
+        if self.folder_state_dir is None or self.folder_state_dir.exists():
+            return
+        old = sorted(self.state_dir.glob("channel-*.json"))
+        if not old:
+            return
+        self.folder_state_dir.mkdir(parents=True, exist_ok=True)
+        for f in old:
+            os.replace(f, self.folder_state_dir / f.name)
+        log.info("Moved %d channel state files into %s", len(old), self.folder_state_dir)
 
     def scan(self) -> List[Channel]:
         try:
@@ -164,7 +247,7 @@ class ChannelSet:
             return []
         found = []
         for e in entries:
-            if e.name.isdigit() and int(e.name) >= 1 and e.is_dir():
+            if is_channel_dir(e):
                 number = int(e.name)
                 path = Path(e.path)
                 found.append(Channel(number, path, self._state_path(number, path)))

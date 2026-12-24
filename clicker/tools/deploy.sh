@@ -13,8 +13,9 @@ host="$1"; shift
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "==> Copying code to $host:clicker-src"
-# COPYFILE_DISABLE stops macOS tar from adding ._ resource-fork files.
-COPYFILE_DISABLE=1 tar -C "$repo" -czf - \
+# COPYFILE_DISABLE and --no-xattrs stop macOS tar from adding ._ files and
+# extended attributes that make GNU tar on the Pi print warnings.
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$repo" -czf - \
     --exclude .git --exclude channels --exclude __pycache__ --exclude .DS_Store . \
   | ssh "$host" 'rm -rf clicker-src && mkdir clicker-src && tar -C clicker-src -xzf -'
 

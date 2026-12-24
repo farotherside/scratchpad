@@ -65,7 +65,7 @@ say "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
-  mpv ffmpeg python3 v4l-utils fonts-dejavu-core unattended-upgrades
+  mpv ffmpeg python3 v4l-utils ir-keytable fonts-dejavu-core unattended-upgrades
 
 # --- service user and folders ----------------------------------------------------
 say "Creating the $APP_USER user and folders"
@@ -199,6 +199,18 @@ elif grep -q '^dtoverlay=gpio-ir' "$CONFIG_TXT"; then
   sed -i '/^dtoverlay=gpio-ir/d' "$CONFIG_TXT"
   REBOOT_NEEDED=1
 fi
+
+# --- USB drives ---------------------------------------------------------------------
+# Mount USB drives read-only as they're plugged in, under /run/media/system/
+# named after the drive's label, so the settings menu (C on a keyboard) can
+# offer them as channels folders. Read-only, because the player never writes
+# to media (its state lives in $DATA_DIR/state), and because a read-only drive
+# survives being pulled out without being unmounted.
+say "USB drives mount read-only under /run/media/system"
+cat > /etc/udev/rules.d/90-clicker-usb.rules <<'EOF'
+ACTION=="add", SUBSYSTEMS=="usb", SUBSYSTEM=="block", ENV{ID_FS_USAGE}=="filesystem", RUN{program}+="/usr/bin/systemd-mount --no-block --automount=yes --collect --options=ro,nosuid,nodev,noexec $devnode"
+EOF
+udevadm control --reload-rules || true
 
 # --- reliability ------------------------------------------------------------------
 say "Wi-Fi power saving off, log size capped, security updates on"

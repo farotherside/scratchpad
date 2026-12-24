@@ -50,8 +50,15 @@ class Mpv:
         cmd = [self.mpv_path, "--idle=yes",
                "--input-ipc-server=" + self.socket_path] + self.args
         log.debug("Starting: %s", " ".join(cmd))
+        stdout = None
+        if self.terminal_input and os.isatty(0):
+            # mpv only reads keys from the terminal when its output goes to
+            # one too. Under systemd ours goes to the journal, so hand mpv the
+            # console (our stdin) for output as well. Its error messages reach
+            # the journal over the socket instead (see request_log_messages).
+            stdout = 0
         self.proc = subprocess.Popen(
-            cmd, stdin=None if self.terminal_input else subprocess.DEVNULL)
+            cmd, stdin=None if self.terminal_input else subprocess.DEVNULL, stdout=stdout)
 
         deadline = time.monotonic() + timeout
         while True:

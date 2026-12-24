@@ -9,10 +9,11 @@ import logging
 import subprocess
 import time
 from queue import Empty, Queue
+from pathlib import Path
 from typing import Callable, List, Optional
 
 from .channels import Channel, ChannelSet, Position, read_json, write_json_atomic
-from .config import Config
+from .config import Config, save_setting
 from .tv import TV_EVENT
 
 log = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ STANDBY_RETRY_SECONDS = 30.0
 # frame frozen on screen.
 BLANK = "av://lavfi:color=c=black:s=640x360:r=1"
 TIME_POS_ID = 1
+MENU_OVERLAY_ID = 1
 
 
 def build_input_conf(cfg: Config) -> str:
@@ -58,7 +60,9 @@ def build_mpv_args(cfg: Config, input_conf_path: str, volume: int) -> List[str]:
         "--hwdec=auto",
         "--volume=%d" % volume,
         "--volume-max=100",
-        "--msg-level=all=error",
+        # With terminal input, mpv's output goes to the console, where nobody
+        # can read it: keep it quiet there, and log its errors via the socket.
+        "--msg-level=all=no" if cfg.terminal_input else "--msg-level=all=error",
         "--title=clicker",
     ]
     if cfg.fullscreen:
@@ -70,7 +74,9 @@ def build_mpv_args(cfg: Config, input_conf_path: str, volume: int) -> List[str]:
 
 class Player:
     def __init__(self, cfg: Config, channels: ChannelSet, mpv, events: Queue,
-                 clock: Callable[[], float] = time.monotonic, tv=None):
+                 clock: Callable[[], float] = time.monotonic, tv=None,
+                 settings_path: Optional[Path] = None,
+                 default_channels_dir: Optional[str] = None):
         self.cfg = cfg
         self.channels = channels
         self.mpv = mpv
@@ -78,6 +84,9 @@ class Player:
         self.clock = clock
         self.tv = tv                     # TvMonitor, when following the TV's power
         self.tv_paused = False           # paused because the TV is (believed) off
+        self.settings_path = settings_path  # where menu changes are saved
+        self.default_channels_dir = default_channels_dir or cfg.channels_dir
+        self.menu = None                 # the settings menu, while it's open
 
         self.current: Optional[Channel] = None
         self.position = Position(None)   # where the current channel is
@@ -105,6 +114,8 @@ class Player:
 
     def start(self) -> None:
         self.mpv.command("observe_property", TIME_POS_ID, "time-pos")
+        if self.cfg.terminal_input:
+            self._cmd("request_log_messages", "error")
         chans = self.channels.scan()
         if not chans:
             log.warning("No channels found in %s", self.channels.root)
@@ -160,6 +171,8 @@ class Player:
             self._on_end_file(ev)
         elif name == TV_EVENT:
             self.on_tv_state(ev.get("state"))
+        elif name == "log-message":
+            log.warning("mpv: [%s] %s", ev.get("prefix"), str(ev.get("text", "")).rstrip())
         elif name in ("shutdown", "clicker-disconnected"):
             log.info("mpv went away; exiting")
             self.running = False
@@ -200,7 +213,15 @@ class Player:
             # thought about the TV. If it really is off, the next CEC check
             # will pause again.
             self._tv_resume(switch_input=False)
-        if action == "power":
+        if self.menu is not None:
+            self._menu_key(action)
+            return
+        if action == "menu":
+            self.open_menu()
+        elif action == "select":
+            if self.current is not None and not self.standby:
+                self._show(self.current.label)
+        elif action == "power":
             self.power_off()
         elif action in ("channel_up", "channel_down"):
             self._queue_channel_step(1 if action == "channel_up" else -1)
@@ -242,6 +263,137 @@ class Player:
 
     def _clamp_volume(self, value: int) -> int:
         return max(self.cfg.volume_min, min(self.cfg.volume_max, int(value)))
+
+    # ----- settings menu ---------------------------------------------------------
+
+    def open_menu(self) -> None:
+        from .menu import build_settings_menu
+        self.pending_channel = None
+        self.menu = build_settings_menu(self)
+        self._cmd("set_property", "pause", True)
+        self._cmd("show-text", "", 0)
+        self._draw_menu()
+
+    def close_menu(self) -> None:
+        if self.menu is None:
+            return
+        self.menu = None
+        self._cmd("osd-overlay", MENU_OVERLAY_ID, "none", "")
+        if self.power and not self.tv_paused:
+            self._cmd("set_property", "pause", False)
+        if self.standby:
+            self._show_standby()
+        elif self.current is not None:
+            self._show(self.current.label)
+
+    def _menu_key(self, action: str) -> None:
+        m = self.menu
+        if action == "menu":
+            self.close_menu()
+            return
+        if action == "power":
+            self.close_menu()
+            self.power_off()
+            return
+        handler = {
+            "channel_up": lambda: m.move(-1),
+            "channel_down": lambda: m.move(1),
+            "volume_up": lambda: m.adjust(1),
+            "volume_down": lambda: m.adjust(-1),
+            "select": m.select,
+            "back": m.back,
+        }.get(action)
+        if handler is not None:
+            handler()
+        if self.menu is m:               # a menu item may have closed it already
+            if m.closed:
+                self.close_menu()
+            else:
+                self._draw_menu()
+
+    def _draw_menu(self) -> None:
+        self._cmd("osd-overlay", MENU_OVERLAY_ID, "ass-events",
+                  self.menu.render(self.cfg.osd_color), 1280, 720, 10)
+
+    def _save_setting(self, key: str, value) -> None:
+        if self.settings_path is None:
+            return
+        try:
+            save_setting(self.settings_path, key, value)
+        except OSError as e:
+            log.error("Could not save setting %s: %s", key, e)
+
+    # Things the menu does. Each returns a short message for the menu.
+
+    def change_channels_dir(self, path: Path) -> None:
+        """Play from another channels folder, and remember it."""
+        log.info("Channels folder: %s", path)
+        self._save_position(force=True)
+        self._save_global()
+        self.cfg.channels_dir = str(path)
+        self._save_setting("channels_dir", str(path))
+        self.channels = ChannelSet(Path(path), self.cfg.state_path)
+        self.current = None
+        self.position = Position(None)
+        self.entry_id = None
+        self.loaded = False
+        self.close_menu()
+        chans = self.channels.scan()
+        if chans:
+            self._tune(chans[0])
+        else:
+            self._enter_standby(None)
+
+    def rescan(self) -> int:
+        chans = self.channels.scan()
+        if self.standby and chans:
+            current = self.current
+            target = next((c for c in chans if current and c.number == current.number), chans[0])
+            if target.files():
+                self._tune(target)
+        return len(chans)
+
+    def reset_channel(self, channel: Channel) -> str:
+        self._forget(channel)
+        self._restart_current_if(channel)
+        return "Channel %s starts over" % channel.label
+
+    def reset_all_channels(self) -> str:
+        chans = self.channels.scan()
+        for c in chans:
+            self._forget(c)
+        if self.current is not None:
+            self._restart_current_if(self.current)
+        return "Every channel starts over"
+
+    def set_normalize_audio(self, on: bool) -> None:
+        self.cfg.normalize_audio = on
+        self._cmd("set_property", "af", self.cfg.audio_filter if on else "")
+        self._save_setting("normalize_audio", on)
+
+    def restart(self) -> None:
+        """Exit so systemd starts us again fresh."""
+        log.info("Restart requested from the menu")
+        self.close_menu()
+        self.running = False
+
+    def _forget(self, channel: Channel) -> None:
+        try:
+            channel.state_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.error("Could not reset channel %d: %s", channel.number, e)
+
+    def _restart_current_if(self, channel: Channel) -> None:
+        cur = self.current
+        if cur is None or cur.number != channel.number or self.standby:
+            return
+        files = cur.files()
+        if files:
+            pos = Position(files[0], 0.0)
+            cur.save_position(pos)
+            self._play(pos)
 
     # ----- the TV's own power -------------------------------------------------------
 
@@ -371,6 +523,8 @@ class Player:
         self.next_standby_retry = self.clock() + STANDBY_RETRY_SECONDS
 
     def _show_standby(self) -> None:
+        if self.menu is not None:
+            return
         label = self.current.label + "\n" if self.current is not None else ""
         self._cmd("show-text", label + self.cfg.standby_text, 24 * 3600 * 1000)
         self.overlay_until = 0.0
@@ -394,7 +548,7 @@ class Player:
             self._save_position()
             if self.global_dirty:
                 self._save_global()
-        if self.standby:
+        if self.standby and self.menu is None:
             if self.overlay_until and now >= self.overlay_until:
                 self._show_standby()
             if now >= self.next_standby_retry:
@@ -426,6 +580,8 @@ class Player:
     # ----- helpers ---------------------------------------------------------------
 
     def _show(self, text: str, seconds: Optional[float] = None) -> None:
+        if self.menu is not None:
+            return
         secs = self.cfg.overlay_seconds if seconds is None else seconds
         self._cmd("show-text", text, int(secs * 1000))
         self.overlay_until = self.clock() + secs if self.standby else 0.0
